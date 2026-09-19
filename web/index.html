@@ -87,6 +87,14 @@ Refreshing every second.</div>
   <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
 </table>
 
+<h2>Sensors</h2>
+<table>
+  <thead><tr>
+    <th>id</th><th>calibrated</th><th>raw</th><th>correction</th><th>status</th>
+  </tr></thead>
+  <tbody id="sensors"><tr><td colspan="5" class="muted">waiting&hellip;</td></tr></tbody>
+</table>
+
 <h2>Gateway</h2>
 <div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
 overflowed are counted here and are <b>not</b> a signal problem &mdash; at 10&nbsp;packets/s
@@ -217,34 +225,85 @@ async function tick() {
   }
 }
 
+// One frame carries every sensor on the bus. Older packets from before multi-sensor
+// support carried a single bare reading, so that shape is still accepted -- the hour
+// buffer holds both for a while after a reflash.
+function sensorsIn(reading) {
+  if (Array.isArray(reading.s)) return reading.s;
+  if (typeof reading.t === "number") return [Object.assign({id: "\u2013"}, reading)];
+  return [];
+}
+
+function median(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  const middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function statusOf(sensor) {
+  if (sensor.sim === 1) return ["synthetic, no sensor", true];
+  if (sensor.cal === 0) return ["UNCALIBRATED", true];
+  if (sensor.q) return [sensor.q, true];
+  return ["calibrated", false];
+}
+
 // A dash only when there genuinely is no reading -- never as an intermediate state.
 function renderReading(packet, mac) {
   const value = el("reading");
   const note = el("readingNote");
-  if (!packet || !packet.json || typeof packet.json.t !== "number") {
+  const rows = el("sensors");
+
+  const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
+  const usable = sensors.filter(s => typeof s.t === "number");
+  if (usable.length === 0) {
     value.textContent = "\u2013";
     note.textContent = mac ? "no reading from " + mac : "waiting for a sensor";
-    // Set explicitly, not left inherited: every branch here must fully determine the
-    // styling, or a class from the previous render sticks around.
     note.className = "note alert";
+    rows.innerHTML = '<tr><td colspan="5" class="muted">no readings</td></tr>';
     return;
   }
-  const reading = packet.json;
-  // Two decimals: the calibration cannot outrun the sensor's resolution, and the
-  // calibration document says not to present corrected values with more than that.
-  value.textContent = reading.t.toFixed(2) + " \u00b0C";
 
-  const parts = [];
-  if (typeof reading.raw === "number") {
-    // Both values, because the difference is the calibration doing its job.
-    parts.push(`raw ${reading.raw.toFixed(2)} \u00b0C (${(reading.t - reading.raw >= 0 ? "+" : "")}`
-               + `${(reading.t - reading.raw).toFixed(2)})`);
+  // Two decimals: the correction cannot outrun the sensor's resolution, and the
+  // calibration document says not to present corrected values with more than that.
+  const headline = usable.length === 1 ? usable[0].t : median(usable.map(s => s.t));
+  value.textContent = headline.toFixed(2) + " \u00b0C";
+
+  if (usable.length === 1) {
+    const sensor = usable[0];
+    const parts = [];
+    if (typeof sensor.raw === "number") {
+      const delta = sensor.t - sensor.raw;
+      parts.push(`raw ${sensor.raw.toFixed(2)} \u00b0C (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`);
+    }
+    const [label, isAlert] = statusOf(sensor);
+    if (isAlert) parts.push(label);
+    note.textContent = parts.join(" \u00b7 ");
+    note.className = isAlert ? "note alert" : "note";
+  } else {
+    // The calibration document's rule: the median of the corrected values is the best
+    // estimate of the temperature -- but only for sensors in the same medium. Said
+    // plainly here rather than implied, since two sensors in different rooms have a
+    // median that means nothing.
+    const spread = Math.max(...usable.map(s => s.t)) - Math.min(...usable.map(s => s.t));
+    note.textContent = `median of ${usable.length} sensors \u00b7 spread `
+                     + `${spread.toFixed(2)} \u00b0C \u00b7 only meaningful in one medium`;
+    note.className = spread > 1.0 ? "note alert" : "note";
   }
-  if (reading.cal === 0) parts.push("UNCALIBRATED");
-  if (reading.sim === 1) parts.push("synthetic, no sensor");
-  if (reading.q) parts.push(reading.q);
-  note.textContent = parts.length ? parts.join(" \u00b7 ") : "calibrated";
-  note.className = (reading.cal === 0 || reading.sim === 1 || reading.q) ? "note alert" : "note";
+
+  rows.innerHTML = sensors.map(sensor => {
+    if (typeof sensor.t !== "number") {
+      return `<tr><td class="mac">${sensor.id}</td>`
+           + `<td colspan="4" class="muted">no reading</td></tr>`;
+    }
+    const [label, isAlert] = statusOf(sensor);
+    const raw = typeof sensor.raw === "number" ? sensor.raw.toFixed(2) + " \u00b0C" : "\u2013";
+    const delta = typeof sensor.raw === "number"
+      ? ((sensor.t - sensor.raw >= 0 ? "+" : "") + (sensor.t - sensor.raw).toFixed(2))
+      : "\u2013";
+    return `<tr><td class="mac">${sensor.id}</td><td>${sensor.t.toFixed(2)} \u00b0C</td>`
+         + `<td class="muted">${raw}</td><td class="muted">${delta}</td>`
+         + `<td class="${isAlert ? "q0" : "muted"}">${label}</td></tr>`;
+  }).join("");
 }
 
 tick();
