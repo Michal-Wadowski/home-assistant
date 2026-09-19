@@ -29,6 +29,19 @@
 // and 4.2 V through a 2:1 divider is 2.10 V, so a fully charged cell sits inside the range
 // with headroom for the 4.25-4.3 V a charger may briefly present.
 //
+// ON BATTERY, SWITCH THE DIVIDER. Tied permanently to ground it conducts 4.2/200k = 21 uA
+// every second of every day, awake or asleep -- about a sixth of the whole light-sleep
+// budget, and far more than any pin state saves. Take the divider's low end to a spare
+// GPIO instead of GND:
+//
+//   BAT+ ──100k──┬──100k── GPIO2 (or any free pin)
+//                └── GPIO3
+//
+// Drive that pin LOW for the moment of the reading and leave it as INPUT the rest of the
+// time; with the low side floating, only leakage flows. Nothing else changes, and
+// BATTERY_DIVIDER_RATIO stays the same. Not implemented here because the divider is not
+// wired yet and the pin choice is the user's.
+//
 // DS18B20 wiring -- flat face towards you, legs down: pin 1 GND, pin 2 DQ, pin 3 VDD.
 // Several sensors share one bus: every DQ to the same pin, one 4.7k pull-up for the bus
 // as a whole, not one per sensor. They are found and read by ROM address, so nothing has
@@ -481,6 +494,27 @@ void enterLightSleep() {
                 SLEEP_DURATION_US / 1000000ULL);
   Serial.flush();
 
+  // PIN STATES FOR SLEEP. Light sleep does not turn GPIOs off: output levels are retained
+  // and pull-ups stay active, deliberately, because the digital domain has to stay powered
+  // for GPIO wake to work at all. So each pin has to be left in a state that sinks and
+  // sources nothing. Floating everything would be the wrong instinct -- an unconnected
+  // floating input can draw more than a driven one, and GPIO9 must keep its pull-up or the
+  // button cannot wake the chip.
+  //
+  //   GPIO10  1-Wire   released to input. This is the one that matters: the bus has a
+  //                    4.7k pull-up to 3V3, so a pin left driving LOW would sink
+  //                    3.3/4700 = 700 uA, several times the whole sleep budget. High-Z
+  //                    lets the pull-up hold the bus idle-high at no cost, and the
+  //                    DS18B20's own standby is under a microamp.
+  //   GPIO8   LED      driven to the dark level. Active-low, so dark means the pin is HIGH
+  //                    and both ends of the LED sit at 3V3: no current through it.
+  //   GPIO9   button   left INPUT_PULLUP, which is required -- it is the wake source. A
+  //                    released button pulls nothing; the ~45k internal pull-up only
+  //                    conducts while the button is actually held down.
+  //   GPIO3   ADC      high-Z as an ADC input; it draws nothing. The divider across it
+  //                    does, continuously, and no pin state here can change that -- see
+  //                    the wiring note at the top of the file.
+  pinMode(ONE_WIRE_PIN, INPUT);
   setLed(false);                  // dark while asleep, so the state is visible
   waitForButtonRelease();
   stopRadio();
