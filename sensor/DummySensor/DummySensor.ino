@@ -223,6 +223,27 @@ static uint8_t currentLength = 0;
 static uint8_t attemptsLeft = 0;
 static unsigned long attemptSentAt = 0;
 
+// LED PATTERNS, so the node can be diagnosed with no USB attached. Without serial the
+// blue LED is the only channel, and "it blinks" covers several very different states:
+//
+//   three slow blinks (400 ms)   just booted. Seen ONCE at power-up: normal.
+//                                Seen REPEATEDLY: the chip is resetting in a loop, which
+//                                on this module means the supply is sagging under the
+//                                transmit bursts.
+//   slow square wave (~0.5 Hz)   running, and frames are being delivered and acknowledged.
+//   double blink (60 ms) each    running, but the frame was not acknowledged. The radio is
+//     second                     alive and the gateway is not hearing it.
+//
+// So a steady slow square wave is healthy; anything repeating fast is not.
+static const uint16_t LED_BOOT_BLINK_MS = 400;
+static const uint16_t LED_BOOT_GAP_MS = 200;
+static const uint8_t LED_BOOT_BLINKS = 3;
+static const uint16_t LED_FAIL_BLINK_MS = 60;
+
+// Survives a reset, so a boot loop can be counted even when no packet gets out. Cleared
+// only by a power cycle.
+RTC_DATA_ATTR static uint32_t bootCount = 0;
+
 static unsigned long lastReport = 0;
 static unsigned long lastRescan = 0;
 static bool ledLit = false;
@@ -238,9 +259,24 @@ static uint32_t sleepCount = 0;
 // wakes is usually lost before the port is reattached. Carrying it in the 5 s report means
 // the wake reason is still readable afterwards.
 static const char * lastWakeReason = "never slept";
+// How long the chip was actually in sleep, and what the call returned. Both are reported
+// so a current measurement can be interpreted: a sleep that lasted milliseconds did not
+// happen at all, and one that lasted its full term but drew milliamps happened badly.
+static unsigned long lastSleepMs = 0;
+static int lastSleepResult = 0;
 
 void setLed(bool lit) {
   digitalWrite(LED_PIN, (lit == LED_ACTIVE_LOW) ? LOW : HIGH);
+}
+
+// delay() yields on this core, so the watchdog stays fed through these.
+void ledBlink(uint8_t times, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t blink = 0; blink < times; blink++) {
+    setLed(true);
+    delay(onMs);
+    setLed(false);
+    delay(offMs);
+  }
 }
 
 // WiFi task context: set a flag and return. All the decisions happen in loop().
@@ -519,14 +555,31 @@ void enterLightSleep() {
   waitForButtonRelease();
   stopRadio();
 
+  // Measured 9 mA in sleep with nothing attached, against the ~130 uA the datasheet gives
+  // for light sleep. That is close to this chip's MODEM-sleep figure, which is what you get
+  // when the CPU halts but the clocks keep running -- so something is holding them up. The
+  // three things that can, in order of likelihood:
+  //
+  //   1. USB Serial/JTAG. With CDC-on-boot the peripheral is live and needs a 48 MHz clock,
+  //      costing milliamps. Shut down here and brought back after.
+  //   2. The crystal, if nothing tells sleep it may be powered down.
+  //   3. A wake source already asserted, which makes the call return immediately without
+  //      sleeping at all -- previously invisible, because the return value was ignored.
+  Serial.flush();
+  Serial.end();                    // releases the USB Serial/JTAG peripheral and its clock
+  esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL, ESP_PD_OPTION_OFF);
+
   esp_sleep_enable_timer_wakeup(SLEEP_DURATION_US);
   // Low level, because the button pulls the pin down. Any GPIO can do this in light
   // sleep; in deep sleep the C3 would allow only GPIO0..5, which is why this is light.
   gpio_wakeup_enable((gpio_num_t) BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
 
-  esp_light_sleep_start();         // execution resumes here, with RAM intact
+  unsigned long sleepEnteredAt = millis();
+  lastSleepResult = (int) esp_light_sleep_start();   // resumes here, with RAM intact
+  lastSleepMs = millis() - sleepEnteredAt;
 
+  Serial.begin(SERIAL_BAUD);       // USB re-enumerates; the host reattaches on its own
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   gpio_wakeup_disable((gpio_num_t) BUTTON_PIN);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
@@ -540,7 +593,11 @@ void enterLightSleep() {
   } else {
     lastWakeReason = "other";
   }
-  Serial.printf("woke on the %s\n", lastWakeReason);
+  Serial.printf("woke on the %s after %lu ms, esp_light_sleep_start -> %s\n",
+                lastWakeReason, lastSleepMs,
+                lastSleepResult == ESP_OK ? "ESP_OK"
+                : lastSleepResult == ESP_ERR_SLEEP_REJECT ? "ESP_ERR_SLEEP_REJECT (never slept)"
+                : esp_err_to_name(lastSleepResult));
   Serial.flush();
 
   sleepRequested = false;
@@ -573,6 +630,13 @@ void setup() {
   Serial.flush();
 
   startRadio(true);
+
+  bootCount++;
+  Serial.printf("boot #%lu\n", (unsigned long) bootCount);
+  Serial.flush();
+  // Three slow blinks mean "just booted". Repeating, they mean a reset loop.
+  ledBlink(LED_BOOT_BLINKS, LED_BOOT_BLINK_MS, LED_BOOT_GAP_MS);
+
   startConversion(millis());
 }
 
@@ -681,6 +745,8 @@ void serviceAcknowledgement(unsigned long now) {
     delivered++;
     sequence++;              // this measurement made it; the next one is a new number
     awaitingAck = false;
+    ledLit = !ledLit;        // slow square wave: delivered
+    setLed(ledLit);
     return;
   }
 
@@ -695,6 +761,8 @@ void serviceAcknowledgement(unsigned long now) {
   failedReadings++;
   sequence++;
   awaitingAck = false;
+  ledBlink(2, LED_FAIL_BLINK_MS, LED_FAIL_BLINK_MS);   // double blink: not acknowledged
+  setLed(ledLit);
 }
 
 void loop() {
@@ -735,8 +803,6 @@ void loop() {
     awaitingAck = true;
     transmitCurrent();
     phase = PHASE_TRANSMITTING;
-    ledLit = !ledLit;
-    setLed(ledLit);
     return;
   }
 
@@ -756,12 +822,14 @@ void loop() {
                batteryMilliVolts < BATTERY_LOW_MV ? " LOW" : "");
     }
     Serial.printf("sensors=%u seq=%lu delivered=%lu failed=%lu invalid=%lu empty=%lu "
-                  "retx=%lu sleeps=%lu wake=%s batt=%s (%.2f retx/frame, %.2f frames/s) "
-                  "uptime=%lus\n",
+                  "boot=%lu retx=%lu sleeps=%lu wake=%s(%lums,rc=%d) batt=%s "
+                  "(%.2f retx/frame, %.2f frames/s) uptime=%lus\n",
                   sensorCount, (unsigned long) sequence, (unsigned long) delivered,
                   (unsigned long) failedReadings, (unsigned long) invalidReadings,
-                  (unsigned long) emptyFrames, (unsigned long) retransmissions,
-                  (unsigned long) sleepCount, lastWakeReason, batteryText,
+                  (unsigned long) emptyFrames, (unsigned long) bootCount,
+                  (unsigned long) retransmissions,
+                  (unsigned long) sleepCount, lastWakeReason, lastSleepMs, lastSleepResult,
+                  batteryText,
                   resolved ? (double) retransmissions / resolved : 0.0,
                   now ? resolved * 1000.0 / now : 0.0, now / 1000);
     for (uint8_t index = 0; index < sensorCount; index++) {
