@@ -58,9 +58,28 @@ static const uint8_t MAX_RETRANSMISSIONS = 10;
 // budget has to fit inside one SEND_INTERVAL_MS or it would delay the next reading, and
 // an ESP-NOW exchange settles in single-digit milliseconds.
 //
-// Defensive only -- a callback that never arrives would otherwise wedge the state machine
-// forever. It is not the retry cadence.
-static const uint32_t ACK_TIMEOUT_MS = 30;
+// ESCAPE HATCH ONLY, and deliberately far longer than any real callback latency. It used
+// to be 30 ms, sized against an unreachable peer which fails fast -- but a weak *present*
+// link makes the MAC layer retry harder before reporting, so the callback takes longer,
+// the timeout fired early, and the code called esp_now_send() again with a send still in
+// flight. That overlapped transmissions, misattributed the callbacks to the wrong attempt,
+// and burned the retry budget on sends that never went out. A timeout now abandons the
+// reading; it never retransmits. Retransmission happens only on a real failure callback.
+static const uint32_t ACK_TIMEOUT_MS = 500;
+
+// Retries stop once this much of the interval has gone, even with attempts left. Without
+// it the sender transmits continuously on a bad link -- every retry triggers a fresh
+// MAC-layer burst, and that airtime competes with the gateway's own WiFi on this same
+// channel, which is how retrying made delivery worse rather than better. Stopping early
+// leaves the channel quiet and gets the next, fresher measurement out sooner.
+static const uint32_t RETRY_BUDGET_MS = (SEND_INTERVAL_MS * 6) / 10;
+
+// A superseded reading consumes its sequence number. On a weak link EVERY reading is
+// superseded, so not consuming one froze the number entirely: the few readings that did
+// get through all carried the same seq, the service read them as duplicates rather than
+// progress, and the ratio showed 100% while almost nothing arrived. Set this false to go
+// back to treating a dropped measurement as invisible.
+static const bool SUPERSEDED_READING_CONSUMES_SEQUENCE = true;
 
 // A slow synthetic wave, so the web page shows a value that visibly moves.
 static const float DUMMY_BASE_CELSIUS = 21.0f;
@@ -105,6 +124,7 @@ static char currentPayload[64];
 static uint8_t currentLength = 0;
 static uint8_t attemptsLeft = 0;
 static unsigned long attemptSentAt = 0;
+static unsigned long readingStartedAt = 0;
 
 static unsigned long lastSend = 0;
 static unsigned long lastReport = 0;
@@ -185,29 +205,35 @@ float dummyCelsius(uint32_t packetNumber) {
 
 // Resolves the reading in flight: acknowledged, worth another try, or given up on.
 void serviceAcknowledgement(unsigned long now) {
-  bool timedOut = !ackArrived && (now - attemptSentAt >= ACK_TIMEOUT_MS);
-  if (!ackArrived && !timedOut) {
-    return;   // still outstanding
+  if (!ackArrived) {
+    if (now - attemptSentAt >= ACK_TIMEOUT_MS) {
+      // The callback never came. Deliberately no retransmission here: sending again while
+      // one may still be in flight is exactly what broke this on a weak link.
+      failedReadings++;
+      sequence++;
+      awaitingAck = false;
+    }
+    return;
   }
 
-  bool success = ackArrived && ackWasSuccess;
   ackArrived = false;
 
-  if (success) {
+  if (ackWasSuccess) {
     delivered++;
     sequence++;               // this measurement made it; the next one is a new number
     awaitingAck = false;
     return;
   }
 
-  if (attemptsLeft > 0) {
+  bool budgetSpent = (now - readingStartedAt) >= RETRY_BUDGET_MS;
+  if (attemptsLeft > 0 && !budgetSpent) {
     attemptsLeft--;
     retransmissions++;
     transmitCurrent();        // same bytes, same seq -- it is the same measurement
     return;
   }
 
-  // Out of retries. Consume the number so the gap is visible to the service as real loss.
+  // Out of retries, or out of time. Consume the number so the gap is visible as real loss.
   failedReadings++;
   sequence++;
   awaitingAck = false;
@@ -218,9 +244,12 @@ void serviceAcknowledgement(unsigned long now) {
 // is due is stale, and a stale measurement is worth less than the current one.
 void startReading(unsigned long now) {
   if (awaitingAck) {
-    // Superseded, so deliberately NOT a lost packet: the number is reused rather than
-    // consumed, and the service sees no gap. See the sequence policy above.
     droppedReadings++;
+    if (SUPERSEDED_READING_CONSUMES_SEQUENCE) {
+      // It was transmitted and never acknowledged, so from the receiver's side this
+      // measurement is simply missing. Leaving a gap is what keeps the ratio honest.
+      sequence++;
+    }
   }
 
   currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
@@ -228,8 +257,8 @@ void startReading(unsigned long now) {
                                      (unsigned long) sequence, dummyCelsius(sequence));
   attemptsLeft = MAX_RETRANSMISSIONS;
   awaitingAck = true;
+  readingStartedAt = now;
   transmitCurrent();
-  (void) now;
 }
 
 void loop() {
