@@ -34,6 +34,7 @@
 #include <esp_wifi.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include "Calibration.h"
 
 // The access point is pinned to channel 1 and ESP-NOW cannot cross channels, so every
 // peer hardcodes this. A mismatch makes every packet vanish with no error anywhere.
@@ -63,10 +64,14 @@ static const uint8_t SENSOR_RESOLUTION_BITS = 12;
 // has changed between versions. The margin covers a slow part.
 static const uint32_t CONVERSION_MS = 750;
 static const uint32_t CONVERSION_MARGIN_MS = 50;
-// A DS18B20 reports exactly 85.00 from its power-on register when read before the first
-// conversion has finished. It is a legitimate temperature but not one this rig will ever
-// see, so it is treated as a failed read rather than transmitted as data.
-static const float SENSOR_POWER_ON_VALUE_C = 85.0f;
+// 85.00 is both the DS18B20 power-on-reset sentinel and a legitimate temperature.
+// CALIBRATION.md section 6 is explicit: reject it only when other sensors in the same
+// frame disagree by more than 5 C, and "with no other sensors available, treat it as
+// real". There is one sensor here, so it is transmitted as a reading. This reverses the
+// earlier behaviour in this sketch, which discarded it. Note the practical tension: for a
+// room sensor an exact 85.00 is far more likely to be the sentinel than the weather, so if
+// this node is ever left somewhere cool and starts reporting 85, suspect a read that
+// raced the first conversion rather than a heatwave.
 static const float SENSOR_MIN_VALID_C = -55.0f;
 static const float SENSOR_MAX_VALID_C = 125.0f;
 
@@ -110,7 +115,11 @@ static uint32_t delivered = 0;         // readings acknowledged, first try or la
 static uint32_t retransmissions = 0;   // extra transmissions spent getting them through
 static uint32_t failedReadings = 0;    // gave up after MAX_RETRANSMISSIONS
 static uint32_t invalidReadings = 0;   // sensor read rejected, nothing transmitted
+static float lastRawCelsius = 0.0f;
 static float lastCelsius = 0.0f;
+// NULL when this sensor's ROM is not in the calibration table, in which case the raw
+// value is reported and marked uncalibrated -- never a guessed correction.
+static const SensorCalibration * calibration = NULL;
 
 // Written by the send callback, which runs in the WiFi task -- hence volatile.
 static volatile bool ackArrived = false;
@@ -178,6 +187,25 @@ void setup() {
       Serial.printf("%02x", sensorAddress[index]);
     }
     Serial.println();
+
+    calibration = calibrationForRom(sensorAddress);
+    if (calibration == NULL) {
+      Serial.println("  NOT in the calibration table -- raw values only, marked cal:0");
+    } else {
+      // The document's own test vectors, run here on this hardware. Passing them proves
+      // the double-precision Horner evaluation on this chip matches the reference, not
+      // merely that the coefficients were copied across correctly.
+      double worstError = 0.0;
+      bool passed = calibrationSelfTest(*calibration, &worstError);
+      Serial.printf("  calibration %s: %u test vectors, worst error %.6f C (tol %.3f)\n",
+                    passed ? "OK" : "FAILED", CALIBRATION_TEST_POINTS, worstError,
+                    CALIBRATION_TEST_TOLERANCE_C);
+      if (!passed) {
+        // Reporting a wrong number confidently is worse than reporting a raw one.
+        Serial.println("  refusing to apply a calibration that fails its own vectors");
+        calibration = NULL;
+      }
+    }
   } else {
     Serial.printf("NO DS18B20 on GPIO%u (%u devices) -- sending synthetic values marked "
                   "\"sim\":1. Check the 4.7k pull-up to 3V3.\n", ONE_WIRE_PIN, found);
@@ -223,9 +251,10 @@ float readSensor() {
     return syntheticCelsius(sequence);
   }
   float celsius = sensors.getTempC(sensorAddress);
+  // -127 means disconnected: always reject. 85.00 is deliberately NOT rejected -- see the
+  // note on SENSOR_MIN_VALID_C above.
   if (celsius == DEVICE_DISCONNECTED_C
-      || celsius <= SENSOR_MIN_VALID_C || celsius >= SENSOR_MAX_VALID_C
-      || celsius == SENSOR_POWER_ON_VALUE_C) {
+      || celsius <= SENSOR_MIN_VALID_C || celsius >= SENSOR_MAX_VALID_C) {
     return NAN;
   }
   return celsius;
@@ -279,11 +308,37 @@ void loop() {
       startConversion(now);          // nothing worth sending; measure again
       return;
     }
-    lastCelsius = celsius;
-    currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
-                                       sensorPresent ? "{\"seq\":%lu,\"t\":%.2f}"
-                                                     : "{\"seq\":%lu,\"t\":%.2f,\"sim\":1}",
-                                       (unsigned long) sequence, celsius);
+    lastRawCelsius = celsius;
+    if (calibration != NULL) {
+      lastCelsius = (float) calibratedCelsius(*calibration, (double) celsius);
+    } else {
+      lastCelsius = celsius;
+    }
+
+    // Two decimals at most: the correction cannot outrun the sensor's own resolution, and
+    // CALIBRATION.md says not to present calibrated values with more precision than that.
+    if (!sensorPresent) {
+      currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
+                                         "{\"seq\":%lu,\"t\":%.2f,\"sim\":1}",
+                                         (unsigned long) sequence, lastCelsius);
+    } else if (calibration == NULL) {
+      currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
+                                         "{\"seq\":%lu,\"t\":%.2f,\"cal\":0}",
+                                         (unsigned long) sequence, lastCelsius);
+    } else {
+      CalibrationQuality quality = calibrationQuality(lastCelsius);
+      if (quality == CALIBRATION_QUALITY_VALID) {
+        currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
+                                           "{\"seq\":%lu,\"t\":%.2f,\"raw\":%.2f}",
+                                           (unsigned long) sequence, lastCelsius,
+                                           lastRawCelsius);
+      } else {
+        currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
+                                           "{\"seq\":%lu,\"t\":%.2f,\"raw\":%.2f,\"q\":\"%s\"}",
+                                           (unsigned long) sequence, lastCelsius,
+                                           lastRawCelsius, calibrationQualityName(quality));
+      }
+    }
     attemptsLeft = MAX_RETRANSMISSIONS;
     awaitingAck = true;
     transmitCurrent();
@@ -301,9 +356,10 @@ void loop() {
   if (now - lastReport >= REPORT_INTERVAL_MS) {
     lastReport = now;
     uint32_t resolved = delivered + failedReadings;
-    Serial.printf("t=%.2fC seq=%lu delivered=%lu failed=%lu invalid=%lu retx=%lu "
+    Serial.printf("t=%.2fC raw=%.2fC seq=%lu delivered=%lu failed=%lu invalid=%lu retx=%lu "
                   "(%.2f retx/reading, %.2f readings/s) uptime=%lus\n",
-                  lastCelsius, (unsigned long) sequence, (unsigned long) delivered,
+                  lastCelsius, lastRawCelsius, (unsigned long) sequence,
+                  (unsigned long) delivered,
                   (unsigned long) failedReadings, (unsigned long) invalidReadings,
                   (unsigned long) retransmissions,
                   resolved ? (double) retransmissions / resolved : 0.0,
