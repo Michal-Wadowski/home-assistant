@@ -76,7 +76,18 @@ static uint8_t gatewayMac[] = {0x68, 0xC6, 0x3A, 0xD1, 0x91, 0x18};
 // cannot hold up on USB power -- ~/Arduino/esp32-c3 records association requests expiring
 // (reason=4) -- and left at full power this sketch boot-loops on TG1WDT_SYS_RST before a
 // single byte of serial escapes. The access point is metres away, so this costs nothing.
-static const wifi_power_t WIFI_TX_POWER = WIFI_POWER_8_5dBm;
+// TX power ladder, strongest first. The node starts at the top and steps down one rung
+// every time it comes back from a brownout, because the transmit burst is the largest
+// current draw it makes and the thing most likely to collapse a marginal supply. Each
+// step roughly halves that burst. The chosen rung survives resets in RTC memory, so a
+// board on a weak supply settles at a level it can actually hold instead of rebooting
+// forever -- but it is a mitigation, not a cure: the real fix is bulk capacitance and a
+// supply that can deliver the ~350 mA peak this chip asks for.
+static const wifi_power_t TX_POWER_LADDER[] = {
+  WIFI_POWER_8_5dBm, WIFI_POWER_7dBm, WIFI_POWER_5dBm, WIFI_POWER_2dBm, WIFI_POWER_MINUS_1dBm
+};
+static const uint8_t TX_POWER_STEPS = sizeof(TX_POWER_LADDER) / sizeof(TX_POWER_LADDER[0]);
+RTC_DATA_ATTR static uint8_t txPowerStep = 0;
 
 // The board's blue LED. Active low: LOW is lit. Toggled once per reading, which at roughly
 // one reading a second is a clear heartbeat.
@@ -226,18 +237,19 @@ static unsigned long attemptSentAt = 0;
 // LED PATTERNS, so the node can be diagnosed with no USB attached. Without serial the
 // blue LED is the only channel, and "it blinks" covers several very different states:
 //
-//   three slow blinks (400 ms)   just booted. Seen ONCE at power-up: normal.
-//                                Seen REPEATEDLY: the chip is resetting in a loop, which
-//                                on this module means the supply is sagging under the
-//                                transmit bursts.
+//   N short blinks, then a      just booted, and N is why. Seen ONCE: normal. Seen
+//   pause                       REPEATING: the chip is resetting in a loop and N names
+//                               the cause. 1 = power-on (a clean start), 9 = BROWNOUT
+//                               (the supply collapsed), 14 = power glitch, 4 = panic,
+//                               5/6/7 = a watchdog, 11 = reset by USB, 3 = software.
+//                               Nine repeating blinks means fix the supply.
 //   slow square wave (~0.5 Hz)   running, and frames are being delivered and acknowledged.
 //   double blink (60 ms) each    running, but the frame was not acknowledged. The radio is
 //     second                     alive and the gateway is not hearing it.
 //
 // So a steady slow square wave is healthy; anything repeating fast is not.
-static const uint16_t LED_BOOT_BLINK_MS = 400;
-static const uint16_t LED_BOOT_GAP_MS = 200;
-static const uint8_t LED_BOOT_BLINKS = 3;
+static const uint16_t LED_REASON_BLINK_MS = 150;
+static const uint16_t LED_REASON_PAUSE_MS = 1200;
 static const uint16_t LED_FAIL_BLINK_MS = 60;
 
 // Survives a reset, so a boot loop can be counted even when no packet gets out. Cleared
@@ -463,7 +475,7 @@ void startRadio(bool verbose) {
   // point's channel, which is the one thing that must not change here.
   WiFi.disconnect();
   WiFi.setSleep(false);           // modem sleep would park the radio between packets
-  WiFi.setTxPower(WIFI_TX_POWER); // before any transmitting: see WIFI_TX_POWER above
+  WiFi.setTxPower(TX_POWER_LADDER[txPowerStep]);   // see TX_POWER_LADDER above
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("esp_now_init failed -- nothing will be sent");
@@ -613,6 +625,14 @@ void setup() {
   // Lit immediately, before anything that could hang: the LED alone says the app booted.
   pinMode(LED_PIN, OUTPUT);
   setLed(true);
+
+  // Read before anything else touches the radio: if the last reset was the supply giving
+  // way, this boot transmits at a lower power than the one that failed.
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  if ((resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_PWR_GLITCH)
+      && txPowerStep + 1 < TX_POWER_STEPS) {
+    txPowerStep++;
+  }
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   // 11db is the core's name for the 12 dB setting: about 0..2.5 V at the pin.
   analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
@@ -621,7 +641,7 @@ void setup() {
   delay(USB_SETTLE_MS);
   Serial.println();
   Serial.println("=== DS18B20 ESP-NOW sensor ===");
-  Serial.printf("reset reason=%d\n", (int) esp_reset_reason());
+  Serial.printf("reset reason=%d\n", (int) resetReason);
 
   sensors.begin();
   sensors.setWaitForConversion(false);   // never block the loop for 750 ms
@@ -632,10 +652,14 @@ void setup() {
   startRadio(true);
 
   bootCount++;
-  Serial.printf("boot #%lu\n", (unsigned long) bootCount);
+  Serial.printf("boot #%lu, reset reason %d, tx power step %u of %u\n",
+                (unsigned long) bootCount, (int) resetReason, txPowerStep,
+                TX_POWER_STEPS - 1);
   Serial.flush();
-  // Three slow blinks mean "just booted". Repeating, they mean a reset loop.
-  ledBlink(LED_BOOT_BLINKS, LED_BOOT_BLINK_MS, LED_BOOT_GAP_MS);
+  // Blink the reset reason out, so a board with no USB attached can still say why it
+  // restarted. Repeating, this is the whole diagnosis.
+  ledBlink((uint8_t) resetReason, LED_REASON_BLINK_MS, LED_REASON_BLINK_MS);
+  delay(LED_REASON_PAUSE_MS);
 
   startConversion(millis());
 }
@@ -822,11 +846,11 @@ void loop() {
                batteryMilliVolts < BATTERY_LOW_MV ? " LOW" : "");
     }
     Serial.printf("sensors=%u seq=%lu delivered=%lu failed=%lu invalid=%lu empty=%lu "
-                  "boot=%lu retx=%lu sleeps=%lu wake=%s(%lums,rc=%d) batt=%s "
+                  "boot=%lu tx=step%u retx=%lu sleeps=%lu wake=%s(%lums,rc=%d) batt=%s "
                   "(%.2f retx/frame, %.2f frames/s) uptime=%lus\n",
                   sensorCount, (unsigned long) sequence, (unsigned long) delivered,
                   (unsigned long) failedReadings, (unsigned long) invalidReadings,
-                  (unsigned long) emptyFrames, (unsigned long) bootCount,
+                  (unsigned long) emptyFrames, (unsigned long) bootCount, txPowerStep,
                   (unsigned long) retransmissions,
                   (unsigned long) sleepCount, lastWakeReason, lastSleepMs, lastSleepResult,
                   batteryText,
