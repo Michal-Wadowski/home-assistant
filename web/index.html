@@ -247,7 +247,10 @@ function median(values) {
 }
 
 function statusOf(sensor) {
-  if (sensor.sim === 1) return ["synthetic, no sensor", true];
+  // The node no longer fabricates readings, so "sim" only appears on packets still in the
+  // hour buffer from before that was removed. Kept so those render honestly rather than
+  // as calibrated measurements; it can go once the buffer has turned over.
+  if (sensor.sim === 1) return ["synthetic (legacy packet)", true];
   if (sensor.cal === 0) return ["UNCALIBRATED", true];
   if (sensor.q) return [sensor.q, true];
   return ["calibrated", false];

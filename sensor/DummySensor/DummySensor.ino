@@ -171,12 +171,6 @@ static const uint32_t RESCAN_INTERVAL_MS = 10000;
 static const uint32_t USB_SETTLE_MS = 2000;
 static const int SERIAL_BAUD = 115200;
 
-// Used only when no DS18B20 answers, so the pipeline can still be exercised with no sensor
-// attached. Such packets carry "sim":1 so nothing downstream mistakes them for readings.
-static const float DUMMY_BASE_CELSIUS = 21.0f;
-static const float DUMMY_SWING_CELSIUS = 4.0f;
-static const float DUMMY_PERIOD_READINGS = 60.0f;
-
 OneWire oneWire(ONE_WIRE_PIN);
 DallasTemperature sensors(&oneWire);
 
@@ -263,11 +257,6 @@ void sampleBattery() {
   batteryMilliVolts = batteryPresent ? (uint16_t) atCell : 0;
 }
 
-float syntheticCelsius(uint32_t readingNumber) {
-  float phase = 2.0f * (float) M_PI * (float) readingNumber / DUMMY_PERIOD_READINGS;
-  return DUMMY_BASE_CELSIUS + DUMMY_SWING_CELSIUS * sinf(phase);
-}
-
 void startConversion(unsigned long now) {
   // Between conversions is the only safe moment to search the bus. Only a change in the
   // device count triggers a full re-read, so the common case costs one search and nothing
@@ -340,7 +329,7 @@ void discoverSensors() {
   }
 
   if (sensorCount == 0) {
-    Serial.printf("NO DS18B20 on GPIO%u -- sending synthetic values marked \"sim\":1. "
+    Serial.printf("NO DS18B20 on GPIO%u -- frames will carry no readings. "
                   "Check the 4.7k pull-up to 3V3.\n", ONE_WIRE_PIN);
     return;
   }
@@ -639,19 +628,6 @@ void buildFrame() {
   }
 }
 
-void buildSyntheticFrame() {
-  int written = snprintf(currentPayload, FRAME_BYTES, "{\"seq\":%lu,",
-                         (unsigned long) sequence);
-  if (batteryPresent) {
-    written += snprintf(currentPayload + written, FRAME_BYTES - written,
-                        "\"v\":%.3f,", batteryMilliVolts / 1000.0f);
-  }
-  written += snprintf(currentPayload + written, FRAME_BYTES - written,
-                      "\"s\":[{\"id\":\"none\",\"t\":%.2f,\"sim\":1}]}",
-                      syntheticCelsius(sequence));
-  currentLength = (uint8_t) written;
-}
-
 // Resolves the reading in flight: acknowledged, worth another try, or given up on.
 void serviceAcknowledgement(unsigned long now) {
   if (!ackArrived) {
@@ -709,7 +685,11 @@ void loop() {
     sampleBattery();
 
     if (sensorCount == 0) {
-      buildSyntheticFrame();
+      // No sensors on the bus: send the frame anyway with an empty list. It says "alive,
+      // nothing to report", which is information -- and it keeps the battery reading and
+      // the delivery-ratio measurement running. Inventing a temperature to fill it would
+      // put a number downstream that no sensor ever produced.
+      buildFrame();
     } else if (readFrame() == 0) {
       emptyFrames++;
       startConversion(now);          // nothing worth sending; measure again
