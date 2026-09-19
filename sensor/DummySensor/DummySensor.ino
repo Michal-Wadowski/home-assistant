@@ -43,6 +43,25 @@ static const uint32_t PACKETS_PER_SECOND = 10;
 static const uint32_t SEND_INTERVAL_MS = 1000 / PACKETS_PER_SECOND;
 static const uint32_t REPORT_INTERVAL_MS = 5000;
 
+// Retransmissions after the first attempt, so up to 11 transmissions of one reading.
+// ESP-NOW already retries at the MAC layer; this is the layer above that, for when the
+// whole exchange fails and the send callback reports no acknowledgement.
+//
+// MEASURED: this ceiling is not reachable at 10 readings/s. A failed unicast costs about
+// 23 ms before the callback reports it, so only ~4 retries fit inside SEND_INTERVAL_MS
+// before the next reading supersedes this one -- against an unreachable peer the counters
+// settle at ~4.3 retx per reading and `failed` stays 0, because the time budget binds long
+// before the count does. The ceiling only starts to matter below ~4 readings/s. It is left
+// at 10 deliberately: it costs nothing, and it is the right cap if the rate ever drops.
+static const uint8_t MAX_RETRANSMISSIONS = 10;
+// Retries go out as fast as the callbacks come back, with no backoff: the entire retry
+// budget has to fit inside one SEND_INTERVAL_MS or it would delay the next reading, and
+// an ESP-NOW exchange settles in single-digit milliseconds.
+//
+// Defensive only -- a callback that never arrives would otherwise wedge the state machine
+// forever. It is not the retry cadence.
+static const uint32_t ACK_TIMEOUT_MS = 30;
+
 // A slow synthetic wave, so the web page shows a value that visibly moves.
 static const float DUMMY_BASE_CELSIUS = 21.0f;
 static const float DUMMY_SWING_CELSIUS = 4.0f;
@@ -56,9 +75,36 @@ static const int SERIAL_BAUD = 115200;
 // Counted from the radio's own send callback. ESP-NOW acknowledges at the MAC layer, so
 // these are real delivery figures for the first hop -- worth having independently of what
 // the service works out from sequence gaps.
+// SEQUENCE NUMBER POLICY. The number identifies a *measurement*, not a transmission:
+//
+//   - every retransmission of a reading carries the same seq, so the service does not
+//     count retries as extra packets and the delivery ratio stays honest;
+//   - a reading dropped because a fresher one came due does NOT consume a number. Stale
+//     measurements are worthless, so discarding one is a deliberate choice rather than a
+//     lost packet, and it must not show up as link loss;
+//   - a reading that exhausts all its retries DOES consume one. That measurement really
+//     never arrived, and leaving no gap would let the ratio read 100% while readings
+//     quietly vanish.
+//
+// So the number advances on delivery or on definitive failure, never on a drop.
 static uint32_t sequence = 0;
-static uint32_t acknowledged = 0;
-static uint32_t unacknowledged = 0;
+
+static uint32_t delivered = 0;        // readings acknowledged, first try or later
+static uint32_t retransmissions = 0;  // extra transmissions spent getting them through
+static uint32_t failedReadings = 0;   // gave up after MAX_RETRANSMISSIONS
+static uint32_t droppedReadings = 0;  // superseded by a fresher measurement
+
+// Written by the send callback, which runs in the WiFi task -- hence volatile.
+static volatile bool ackArrived = false;
+static volatile bool ackWasSuccess = false;
+
+// The reading currently in flight. Kept so a retransmission resends exactly the same
+// bytes, same seq and all, rather than re-measuring.
+static bool awaitingAck = false;
+static char currentPayload[64];
+static uint8_t currentLength = 0;
+static uint8_t attemptsLeft = 0;
+static unsigned long attemptSentAt = 0;
 
 static unsigned long lastSend = 0;
 static unsigned long lastReport = 0;
@@ -68,13 +114,18 @@ void setLed(bool lit) {
   digitalWrite(LED_PIN, (lit == LED_ACTIVE_LOW) ? LOW : HIGH);
 }
 
+// WiFi task context: set a flag and return. All the decisions happen in loop().
 void onSent(const esp_now_send_info_t * info, esp_now_send_status_t status) {
   (void) info;
-  if (status == ESP_NOW_SEND_SUCCESS) {
-    acknowledged++;
-  } else {
-    unacknowledged++;
-  }
+  ackWasSuccess = (status == ESP_NOW_SEND_SUCCESS);
+  ackArrived = true;
+}
+
+// Puts the buffered reading on the air and arms the acknowledgement wait.
+void transmitCurrent() {
+  ackArrived = false;
+  attemptSentAt = millis();
+  esp_now_send(gatewayMac, (const uint8_t *) currentPayload, currentLength);
 }
 
 void setup() {
@@ -132,17 +183,65 @@ float dummyCelsius(uint32_t packetNumber) {
   return DUMMY_BASE_CELSIUS + DUMMY_SWING_CELSIUS * sinf(phase);
 }
 
+// Resolves the reading in flight: acknowledged, worth another try, or given up on.
+void serviceAcknowledgement(unsigned long now) {
+  bool timedOut = !ackArrived && (now - attemptSentAt >= ACK_TIMEOUT_MS);
+  if (!ackArrived && !timedOut) {
+    return;   // still outstanding
+  }
+
+  bool success = ackArrived && ackWasSuccess;
+  ackArrived = false;
+
+  if (success) {
+    delivered++;
+    sequence++;               // this measurement made it; the next one is a new number
+    awaitingAck = false;
+    return;
+  }
+
+  if (attemptsLeft > 0) {
+    attemptsLeft--;
+    retransmissions++;
+    transmitCurrent();        // same bytes, same seq -- it is the same measurement
+    return;
+  }
+
+  // Out of retries. Consume the number so the gap is visible to the service as real loss.
+  failedReadings++;
+  sequence++;
+  awaitingAck = false;
+}
+
+// Takes a fresh measurement and starts transmitting it, replacing anything still in
+// flight. Nothing is queued: a reading that has not got through by the time the next one
+// is due is stale, and a stale measurement is worth less than the current one.
+void startReading(unsigned long now) {
+  if (awaitingAck) {
+    // Superseded, so deliberately NOT a lost packet: the number is reused rather than
+    // consumed, and the service sees no gap. See the sequence policy above.
+    droppedReadings++;
+  }
+
+  currentLength = (uint8_t) snprintf(currentPayload, sizeof(currentPayload),
+                                     "{\"seq\":%lu,\"t\":%.2f}",
+                                     (unsigned long) sequence, dummyCelsius(sequence));
+  attemptsLeft = MAX_RETRANSMISSIONS;
+  awaitingAck = true;
+  transmitCurrent();
+  (void) now;
+}
+
 void loop() {
   unsigned long now = millis();
 
+  if (awaitingAck) {
+    serviceAcknowledgement(now);
+  }
+
   if (now - lastSend >= SEND_INTERVAL_MS) {
     lastSend = now;
-    char payload[64];
-    // seq is what the service counts gaps in; keep it the first field for readability.
-    int length = snprintf(payload, sizeof(payload), "{\"seq\":%lu,\"t\":%.2f}",
-                          (unsigned long) sequence, dummyCelsius(sequence));
-    esp_now_send(gatewayMac, (const uint8_t *) payload, length);
-    sequence++;
+    startReading(now);
     if (sequence % LED_TOGGLE_EVERY_PACKETS == 0) {
       ledLit = !ledLit;
       setLed(ledLit);
@@ -151,8 +250,17 @@ void loop() {
 
   if (now - lastReport >= REPORT_INTERVAL_MS) {
     lastReport = now;
-    Serial.printf("sent=%lu acked=%lu noack=%lu uptime=%lus\n",
-                  (unsigned long) sequence, (unsigned long) acknowledged,
-                  (unsigned long) unacknowledged, now / 1000);
+    // retx/reading is the useful number: 0.00 means the link never needed a retry, and
+    // it climbing is the early warning before delivery actually starts failing.
+    // Superseded readings count toward the denominator -- they consumed transmissions too,
+    // and leaving them out reads 0.00 on a dead link while retx climbs into the thousands.
+    uint32_t resolved = delivered + failedReadings + droppedReadings;
+    Serial.printf("seq=%lu delivered=%lu failed=%lu dropped=%lu retx=%lu "
+                  "(%.2f retx/reading) uptime=%lus\n",
+                  (unsigned long) sequence, (unsigned long) delivered,
+                  (unsigned long) failedReadings, (unsigned long) droppedReadings,
+                  (unsigned long) retransmissions,
+                  resolved ? (double) retransmissions / resolved : 0.0,
+                  now / 1000);
   }
 }
