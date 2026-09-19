@@ -30,6 +30,8 @@
   .bars { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; }
   .q4, .q3 { color: var(--good); } .q2 { color: var(--warn); }
   .q1, .q0 { color: var(--bad); } .qunknown { color: var(--muted); }
+  /* A note that is flagging something: uncalibrated, synthetic, or out of the valid band. */
+  .note.alert { color: var(--bad); }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
   th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase;
@@ -170,14 +172,20 @@ function renderGateways(gateways) {
     + `<td class="muted">${g.age_seconds.toFixed(1)} s ago</td></tr>`).join("");
 }
 
-async function refresh() {
+// Everything is fetched, then everything is rendered -- one pass, in this order, with no
+// second async chain running alongside. It used to be two independent functions called
+// without awaiting, one of which blanked the reading to a dash while the other filled it
+// in; whichever settled last won, so the value visibly flickered once a second.
+async function tick() {
   try {
-    const [sourcesResponse, gatewaysResponse] = await Promise.all([
+    const [sourcesResponse, latestResponse, gatewaysResponse] = await Promise.all([
       fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
+      fetch(`${ESPNOW}/latest`),
       fetch(`${ESPNOW}/gateways`),
     ]);
     if (!sourcesResponse.ok) throw new Error("espnow /sources HTTP " + sourcesResponse.status);
     const sources = (await sourcesResponse.json()).sources;
+    const latest = (await latestResponse.json()).latest;
     const gateways = (await gatewaysResponse.json()).gateways;
 
     // Prefer the configured sensor; fall back to any single source that is transmitting,
@@ -185,20 +193,16 @@ async function refresh() {
     const macs = Object.keys(sources);
     const mac = sources[SENSOR] ? SENSOR : (macs.length === 1 ? macs[0] : null);
     const state = mac ? sources[mac] : null;
+    const packet = mac ? latest[mac] : null;
 
     renderLink(state ? state.link : null, state);
     renderGateways(gateways);
-
-    const latest = state && state.last_seq !== null ? state : null;
-    el("reading").textContent = "–";
-    if (state) {
-      el("readingNote").textContent = mac === SENSOR ? "from " + mac : "from " + mac + " (fallback)";
-    }
+    renderReading(packet, mac);
 
     if (!state) {
       setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
     } else if (state.age_seconds > STALE_AFTER_SECONDS) {
-      setBanner(`No packet for ${state.age_seconds.toFixed(0)} s — sensor stopped, `
+      setBanner(`No packet for ${state.age_seconds.toFixed(0)} s \u2014 sensor stopped, `
                 + "or the watchdog relay is held down.", "bad");
     } else if (state.link && state.link.bars !== null && state.link.bars <= 1) {
       setBanner("Heavy packet loss. Check the gateway's ring drops below before blaming "
@@ -213,18 +217,36 @@ async function refresh() {
   }
 }
 
-// Fetch the newest reading separately: /latest gives the payload, /sources gives the link.
-async function refreshReading() {
-  try {
-    const body = await (await fetch(`${ESPNOW}/latest`)).json();
-    const packet = body.latest[SENSOR] || Object.values(body.latest)[0];
-    if (packet && packet.json && typeof packet.json.t === "number") {
-      el("reading").textContent = packet.json.t.toFixed(1) + " °C";
-    }
-  } catch (error) { /* the next tick retries */ }
+// A dash only when there genuinely is no reading -- never as an intermediate state.
+function renderReading(packet, mac) {
+  const value = el("reading");
+  const note = el("readingNote");
+  if (!packet || !packet.json || typeof packet.json.t !== "number") {
+    value.textContent = "\u2013";
+    note.textContent = mac ? "no reading from " + mac : "waiting for a sensor";
+    // Set explicitly, not left inherited: every branch here must fully determine the
+    // styling, or a class from the previous render sticks around.
+    note.className = "note alert";
+    return;
+  }
+  const reading = packet.json;
+  // Two decimals: the calibration cannot outrun the sensor's resolution, and the
+  // calibration document says not to present corrected values with more than that.
+  value.textContent = reading.t.toFixed(2) + " \u00b0C";
+
+  const parts = [];
+  if (typeof reading.raw === "number") {
+    // Both values, because the difference is the calibration doing its job.
+    parts.push(`raw ${reading.raw.toFixed(2)} \u00b0C (${(reading.t - reading.raw >= 0 ? "+" : "")}`
+               + `${(reading.t - reading.raw).toFixed(2)})`);
+  }
+  if (reading.cal === 0) parts.push("UNCALIBRATED");
+  if (reading.sim === 1) parts.push("synthetic, no sensor");
+  if (reading.q) parts.push(reading.q);
+  note.textContent = parts.length ? parts.join(" \u00b7 ") : "calibrated";
+  note.className = (reading.cal === 0 || reading.sim === 1 || reading.q) ? "note alert" : "note";
 }
 
-function tick() { refresh(); refreshReading(); }
 tick();
 setInterval(tick, REFRESH_MS);
 </script>
