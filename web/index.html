@@ -80,11 +80,6 @@ Refreshing every second.</div>
     <div class="value qunknown" id="battery">&mdash;</div>
     <div class="note" id="batteryNote">not wired</div>
   </div>
-  <div class="card">
-    <div class="label">reading</div>
-    <div class="value" id="reading">&ndash;</div>
-    <div class="note" id="readingNote">dummy value</div>
-  </div>
 </div>
 
 <h2>Detail</h2>
@@ -92,13 +87,14 @@ Refreshing every second.</div>
   <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
 </table>
 
-<h2>Sensors</h2>
-<table>
-  <thead><tr>
-    <th>id</th><th>calibrated</th><th>raw</th><th>correction</th><th>status</th>
-  </tr></thead>
-  <tbody id="sensors"><tr><td colspan="5" class="muted">waiting&hellip;</td></tr></tbody>
-</table>
+<h2>Temperatures</h2>
+<div class="sub" style="margin-bottom:8px">One card per sensor on the bus, each corrected
+from its own calibration. No average across them &mdash; nothing says they are measuring
+the same thing.</div>
+<div class="grid" id="sensorCards">
+  <div class="card"><div class="label">sensors</div>
+  <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
+</div>
 
 <h2>Gateway</h2>
 <div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
@@ -210,7 +206,7 @@ async function tick() {
 
     renderLink(state ? state.link : null, state);
     renderGateways(gateways);
-    renderReading(packet, mac);
+    renderSensors(packet, mac);
     renderBattery(packet);
 
     if (!state) {
@@ -238,12 +234,6 @@ function sensorsIn(reading) {
   if (Array.isArray(reading.s)) return reading.s;
   if (typeof reading.t === "number") return [Object.assign({id: "\u2013"}, reading)];
   return [];
-}
-
-function median(values) {
-  const sorted = values.slice().sort((a, b) => a - b);
-  const middle = sorted.length >> 1;
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
 function statusOf(sensor) {
@@ -287,62 +277,38 @@ function renderBattery(packet) {
   note.className = (label === "low" || label === "critical") ? "note alert" : "note";
 }
 
-// A dash only when there genuinely is no reading -- never as an intermediate state.
-function renderReading(packet, mac) {
-  const value = el("reading");
-  const note = el("readingNote");
-  const rows = el("sensors");
-
+// One card per sensor, each standing on its own. Deliberately no average across them:
+// nothing says two sensors on this bus are in the same medium, and a mean of a probe in a
+// boiler and one on a shelf is a number describing nothing.
+function renderSensors(packet, mac) {
+  const grid = el("sensorCards");
   const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
-  const usable = sensors.filter(s => typeof s.t === "number");
-  if (usable.length === 0) {
-    value.textContent = "\u2013";
-    note.textContent = mac ? "no reading from " + mac : "waiting for a sensor";
-    note.className = "note alert";
-    rows.innerHTML = '<tr><td colspan="5" class="muted">no readings</td></tr>';
+
+  if (sensors.length === 0) {
+    grid.innerHTML = '<div class="card"><div class="label">sensors</div>'
+      + '<div class="value qunknown">&mdash;</div><div class="note alert">'
+      + (mac ? "none reporting" : "waiting for a sensor") + "</div></div>";
     return;
   }
 
-  // Two decimals: the correction cannot outrun the sensor's resolution, and the
-  // calibration document says not to present corrected values with more than that.
-  const headline = usable.length === 1 ? usable[0].t : median(usable.map(s => s.t));
-  value.textContent = headline.toFixed(2) + " \u00b0C";
-
-  if (usable.length === 1) {
-    const sensor = usable[0];
-    const parts = [];
+  grid.innerHTML = sensors.map(sensor => {
+    if (typeof sensor.t !== "number") {
+      return `<div class="card"><div class="label mac">${sensor.id}</div>`
+           + '<div class="value qunknown">&mdash;</div>'
+           + '<div class="note alert">no reading</div></div>';
+    }
+    const [label, isAlert] = statusOf(sensor);
+    // Two decimals: the correction cannot outrun the sensor's resolution, and the
+    // calibration document says not to present corrected values with more than that.
+    let detail = label;
     if (typeof sensor.raw === "number") {
       const delta = sensor.t - sensor.raw;
-      parts.push(`raw ${sensor.raw.toFixed(2)} \u00b0C (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`);
+      detail = `raw ${sensor.raw.toFixed(2)} (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`
+             + (isAlert ? " \u00b7 " + label : "");
     }
-    const [label, isAlert] = statusOf(sensor);
-    if (isAlert) parts.push(label);
-    note.textContent = parts.join(" \u00b7 ");
-    note.className = isAlert ? "note alert" : "note";
-  } else {
-    // The calibration document's rule: the median of the corrected values is the best
-    // estimate of the temperature -- but only for sensors in the same medium. Said
-    // plainly here rather than implied, since two sensors in different rooms have a
-    // median that means nothing.
-    const spread = Math.max(...usable.map(s => s.t)) - Math.min(...usable.map(s => s.t));
-    note.textContent = `median of ${usable.length} sensors \u00b7 spread `
-                     + `${spread.toFixed(2)} \u00b0C \u00b7 only meaningful in one medium`;
-    note.className = spread > 1.0 ? "note alert" : "note";
-  }
-
-  rows.innerHTML = sensors.map(sensor => {
-    if (typeof sensor.t !== "number") {
-      return `<tr><td class="mac">${sensor.id}</td>`
-           + `<td colspan="4" class="muted">no reading</td></tr>`;
-    }
-    const [label, isAlert] = statusOf(sensor);
-    const raw = typeof sensor.raw === "number" ? sensor.raw.toFixed(2) + " \u00b0C" : "\u2013";
-    const delta = typeof sensor.raw === "number"
-      ? ((sensor.t - sensor.raw >= 0 ? "+" : "") + (sensor.t - sensor.raw).toFixed(2))
-      : "\u2013";
-    return `<tr><td class="mac">${sensor.id}</td><td>${sensor.t.toFixed(2)} \u00b0C</td>`
-         + `<td class="muted">${raw}</td><td class="muted">${delta}</td>`
-         + `<td class="${isAlert ? "q0" : "muted"}">${label}</td></tr>`;
+    return `<div class="card"><div class="label mac">${sensor.id}</div>`
+         + `<div class="value">${sensor.t.toFixed(2)} \u00b0C</div>`
+         + `<div class="note${isAlert ? " alert" : ""}">${detail}</div></div>`;
   }).join("");
 }
 
