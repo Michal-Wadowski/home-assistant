@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Assistant</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1a1a1a; --muted: #6b7280; --line: #e5e7eb;
+    --good: #15803d; --warn: #b45309; --bad: #b91c1c; --panel: #f6f7f9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --fg: #e8eaed; --muted: #9aa0a6; --line: #2c3036;
+      --good: #7bc47f; --warn: #e0a458; --bad: #f08080; --panel: #1c1f24;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+         font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 2px; }
+  .sub { color: var(--muted); margin-bottom: 16px; font-size: 13px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px;
+          background: var(--panel); min-width: 128px; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase;
+                 letter-spacing: .04em; }
+  .card .value { font-size: 26px; font-variant-numeric: tabular-nums; line-height: 1.25; }
+  .card .note { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .bars { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; }
+  .q4, .q3 { color: var(--good); } .q2 { color: var(--warn); }
+  .q1, .q0 { color: var(--bad); } .qunknown { color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase;
+       letter-spacing: .04em; }
+  td.mac { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h2 { font-size: 15px; margin: 18px 0 4px; }
+  .banner { border-radius: 8px; padding: 9px 12px; margin-bottom: 14px; font-size: 13px;
+            display: none; }
+  .banner.show { display: block; }
+  .banner.bad { background: var(--bad); color: #fff; }
+  .banner.warn { background: var(--warn); color: #fff; }
+  .muted { color: var(--muted); }
+  footer { margin-top: 20px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Home Assistant</h1>
+<div class="sub">Dummy ESP-NOW sensor, link quality from sequence-number gaps.
+Refreshing every second.</div>
+
+<div id="banner" class="banner"></div>
+
+<div class="grid">
+  <div class="card">
+    <div class="label">signal</div>
+    <div class="value bars qunknown" id="bars">&mdash;</div>
+    <div class="note" id="quality">no data yet</div>
+  </div>
+  <div class="card">
+    <div class="label">delivered</div>
+    <div class="value" id="ratio">&ndash;</div>
+    <div class="note" id="ratioNote">received / expected</div>
+  </div>
+  <div class="card">
+    <div class="label">lost</div>
+    <div class="value" id="lost">&ndash;</div>
+    <div class="note" id="lostNote">in the window</div>
+  </div>
+  <div class="card">
+    <div class="label">rate</div>
+    <div class="value" id="rate">&ndash;</div>
+    <div class="note">packets/s arriving</div>
+  </div>
+  <div class="card">
+    <div class="label">reading</div>
+    <div class="value" id="reading">&ndash;</div>
+    <div class="note" id="readingNote">dummy value</div>
+  </div>
+</div>
+
+<h2>Detail</h2>
+<table>
+  <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
+</table>
+
+<h2>Gateway</h2>
+<div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
+overflowed are counted here and are <b>not</b> a signal problem &mdash; at 10&nbsp;packets/s
+this is the expected bottleneck, not the radio.</div>
+<table>
+  <thead><tr><th>gateway</th><th>relayed</th><th>dropped by ring</th><th>last seen</th></tr></thead>
+  <tbody id="gateways"><tr><td colspan="4" class="muted">loading&hellip;</td></tr></tbody>
+</table>
+
+<footer id="footer">&nbsp;</footer>
+
+<script>
+// The bus lives on the same host, so a relative path needs no CORS and no configuration.
+const ESPNOW = "/espnow";
+// The dummy sensor's MAC. Left empty would work too -- the page falls back to whichever
+// source is transmitting -- but naming it keeps the reading honest if another node appears.
+const SENSOR = "90:da:72:87:58:80";
+// Short window on purpose: at 10 packets/s this is ~300 samples, enough to mean something
+// and responsive enough that unplugging the sensor shows within seconds. The service's
+// default is 600 s, which would be far too slow to watch live.
+const WINDOW_SECONDS = 30;
+const REFRESH_MS = 1000;
+const MAX_BARS = 4;
+const STALE_AFTER_SECONDS = 5;
+
+const el = (id) => document.getElementById(id);
+
+function setBanner(text, kind) {
+  const banner = el("banner");
+  if (!text) { banner.className = "banner"; return; }
+  banner.textContent = text;
+  banner.className = "banner show " + kind;
+}
+
+function renderLink(link, state) {
+  const bars = el("bars");
+  if (!link || link.bars === null || link.bars === undefined) {
+    bars.textContent = "—";
+    bars.className = "value bars qunknown";
+    el("quality").textContent = link ? link.reason : "no packets";
+    el("ratio").textContent = "–";
+    el("lost").textContent = "–";
+    el("rate").textContent = "–";
+    return;
+  }
+  bars.textContent = "●".repeat(link.bars) + "○".repeat(MAX_BARS - link.bars);
+  bars.className = "value bars q" + link.bars;
+  el("quality").textContent = link.quality;
+
+  el("ratio").textContent = (link.delivery_ratio * 100).toFixed(1) + "%";
+  el("ratioNote").textContent = link.received + " / " + link.expected + " packets";
+  el("lost").textContent = link.lost;
+  el("lostNote").textContent = "over " + link.window_seconds + " s"
+    + (link.resets ? ", " + link.resets + " reset" : "");
+  el("rate").textContent = (link.received / link.window_seconds).toFixed(1);
+
+  const rows = [
+    ["delivery ratio", (link.delivery_ratio * 100).toFixed(2) + "%"],
+    ["received / expected", link.received + " / " + link.expected],
+    ["lost in window", link.lost],
+    ["largest single gap", link.largest_gap],
+    ["sequence resets", link.resets + (link.resets ? " (sensor rebooted?)" : "")],
+    ["last sequence number", link.last_seq],
+    ["window", link.window_seconds + " s"],
+    ["last packet", state ? state.age_seconds.toFixed(1) + " s ago" : "–"],
+    ["packets buffered (1 h cap)", state ? state.packets : "–"],
+    ["rssi", "not available — ESP8266 gateway cannot measure it"],
+  ];
+  el("detail").innerHTML = rows
+    .map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("");
+}
+
+function renderGateways(gateways) {
+  const entries = Object.entries(gateways || {});
+  const body = el("gateways");
+  if (entries.length === 0) {
+    body.innerHTML = '<tr><td colspan="4" class="muted">no gateway has relayed yet</td></tr>';
+    return;
+  }
+  body.innerHTML = entries.map(([mac, g]) =>
+    `<tr><td class="mac">${mac}</td><td>${g.packets}</td>`
+    + `<td>${g.dropped}${g.dropped ? ' <span class="muted">(relay, not signal)</span>' : ""}</td>`
+    + `<td class="muted">${g.age_seconds.toFixed(1)} s ago</td></tr>`).join("");
+}
+
+async function refresh() {
+  try {
+    const [sourcesResponse, gatewaysResponse] = await Promise.all([
+      fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
+      fetch(`${ESPNOW}/gateways`),
+    ]);
+    if (!sourcesResponse.ok) throw new Error("espnow /sources HTTP " + sourcesResponse.status);
+    const sources = (await sourcesResponse.json()).sources;
+    const gateways = (await gatewaysResponse.json()).gateways;
+
+    // Prefer the configured sensor; fall back to any single source that is transmitting,
+    // so the page is still useful if the MAC differs from what was hardcoded.
+    const macs = Object.keys(sources);
+    const mac = sources[SENSOR] ? SENSOR : (macs.length === 1 ? macs[0] : null);
+    const state = mac ? sources[mac] : null;
+
+    renderLink(state ? state.link : null, state);
+    renderGateways(gateways);
+
+    const latest = state && state.last_seq !== null ? state : null;
+    el("reading").textContent = "–";
+    if (state) {
+      el("readingNote").textContent = mac === SENSOR ? "from " + mac : "from " + mac + " (fallback)";
+    }
+
+    if (!state) {
+      setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
+    } else if (state.age_seconds > STALE_AFTER_SECONDS) {
+      setBanner(`No packet for ${state.age_seconds.toFixed(0)} s — sensor stopped, `
+                + "or the watchdog relay is held down.", "bad");
+    } else if (state.link && state.link.bars !== null && state.link.bars <= 1) {
+      setBanner("Heavy packet loss. Check the gateway's ring drops below before blaming "
+                + "the radio.", "warn");
+    } else {
+      setBanner("", "");
+    }
+    el("footer").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (error) {
+    setBanner("Cannot reach espnow-service: " + error.message, "bad");
+    el("footer").textContent = "last attempt failed at " + new Date().toLocaleTimeString();
+  }
+}
+
+// Fetch the newest reading separately: /latest gives the payload, /sources gives the link.
+async function refreshReading() {
+  try {
+    const body = await (await fetch(`${ESPNOW}/latest`)).json();
+    const packet = body.latest[SENSOR] || Object.values(body.latest)[0];
+    if (packet && packet.json && typeof packet.json.t === "number") {
+      el("reading").textContent = packet.json.t.toFixed(1) + " °C";
+    }
+  } catch (error) { /* the next tick retries */ }
+}
+
+function tick() { refresh(); refreshReading(); }
+tick();
+setInterval(tick, REFRESH_MS);
+</script>
+</body>
+</html>
