@@ -91,14 +91,27 @@ const SensorCalibration * calibrationForRom(const uint8_t * rom) {
   return NULL;
 }
 
+// Horner, so the cubic is evaluated without ever forming T^3 explicitly.
+static double deviationAt(const SensorCalibration & calibration, double temperature) {
+  return ((calibration.c3 * temperature + calibration.c2) * temperature
+          + calibration.c1) * temperature + calibration.c0;
+}
+
 double calibratedCelsius(const SensorCalibration & calibration, double rawCelsius) {
   double temperature = rawCelsius;
   for (uint8_t iteration = 0; iteration < CALIBRATION_ITERATIONS; iteration++) {
-    // Horner, so the cubic is evaluated without ever forming T^3 explicitly.
-    double deviation = ((calibration.c3 * temperature + calibration.c2) * temperature
-                        + calibration.c1) * temperature + calibration.c0;
-    temperature = rawCelsius - deviation;
+    temperature = rawCelsius - deviationAt(calibration, temperature);
   }
+
+  // Outside the fitted range, hold the deviation at the boundary and apply it as a plain
+  // offset -- no iteration, since a constant needs none. Continuous with the cubic: at the
+  // switch point the two agree exactly, so there is no step.
+  if (temperature < CALIBRATION_MIN_C) {
+    temperature = rawCelsius - deviationAt(calibration, CALIBRATION_MIN_C);
+  } else if (temperature > CALIBRATION_MAX_C) {
+    temperature = rawCelsius - deviationAt(calibration, CALIBRATION_MAX_C);
+  }
+
   return (temperature - CALIBRATION_OFFSET) / CALIBRATION_SCALE;
 }
 
@@ -119,7 +132,7 @@ bool calibrationSelfTest(const SensorCalibration & calibration, double * worstEr
 
 CalibrationQuality calibrationQuality(double celsius) {
   if (celsius < CALIBRATION_MIN_C || celsius > CALIBRATION_MAX_C) {
-    return CALIBRATION_QUALITY_OUT_OF_RANGE;
+    return CALIBRATION_QUALITY_OFFSET_ONLY;
   }
   if (celsius > CALIBRATION_INDICATIVE_ABOVE_C) {
     return CALIBRATION_QUALITY_INDICATIVE;
@@ -135,6 +148,6 @@ const char * calibrationQualityName(CalibrationQuality quality) {
     case CALIBRATION_QUALITY_VALID: return "valid";
     case CALIBRATION_QUALITY_DEGRADED: return "degraded";
     case CALIBRATION_QUALITY_INDICATIVE: return "indicative";
-    default: return "out-of-range";
+    default: return "offset-only";
   }
 }

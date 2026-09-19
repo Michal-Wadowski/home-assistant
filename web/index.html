@@ -76,6 +76,11 @@ Refreshing every second.</div>
     <div class="note">packets/s arriving</div>
   </div>
   <div class="card">
+    <div class="label">battery</div>
+    <div class="value qunknown" id="battery">&mdash;</div>
+    <div class="note" id="batteryNote">not wired</div>
+  </div>
+  <div class="card">
     <div class="label">reading</div>
     <div class="value" id="reading">&ndash;</div>
     <div class="note" id="readingNote">dummy value</div>
@@ -206,6 +211,7 @@ async function tick() {
     renderLink(state ? state.link : null, state);
     renderGateways(gateways);
     renderReading(packet, mac);
+    renderBattery(packet);
 
     if (!state) {
       setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
@@ -245,6 +251,37 @@ function statusOf(sensor) {
   if (sensor.cal === 0) return ["UNCALIBRATED", true];
   if (sensor.q) return [sensor.q, true];
   return ["calibrated", false];
+}
+
+// Li-ion bands. Deliberately a label and not a percentage: state of charge from open
+// circuit voltage is already approximate for this chemistry, and under a transmitting
+// load it is worse, so a number like "63%" would be more precise than it is true.
+const BATTERY_BANDS = [
+  [4.00, "full", "q4"],
+  [3.70, "good", "q3"],
+  [3.55, "half", "q2"],
+  [3.40, "low", "q1"],
+  [0.00, "critical", "q0"],
+];
+
+// The node omits "v" entirely when nothing is on the divider, so an absent field means
+// not wired rather than a flat cell -- those must not look the same here.
+function renderBattery(packet) {
+  const value = el("battery");
+  const note = el("batteryNote");
+  const volts = packet && packet.json ? packet.json.v : undefined;
+  if (typeof volts !== "number") {
+    value.textContent = "\u2014";
+    value.className = "value qunknown";
+    note.textContent = "not wired";
+    note.className = "note";
+    return;
+  }
+  const [, label, colour] = BATTERY_BANDS.find(([floor]) => volts >= floor);
+  value.textContent = volts.toFixed(2) + " V";
+  value.className = "value " + colour;
+  note.textContent = label;
+  note.className = (label === "low" || label === "critical") ? "note alert" : "note";
 }
 
 // A dash only when there genuinely is no reading -- never as an intermediate state.

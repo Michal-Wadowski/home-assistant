@@ -25,7 +25,10 @@ static const double CALIBRATION_OFFSET = 0.6092;
 static const float CALIBRATION_TEST_RAW[CALIBRATION_TEST_POINTS] = {20.0f, 65.0f, 95.0f};
 static const double CALIBRATION_TEST_TOLERANCE_C = 0.001;
 
-// Beyond these the polynomial is extrapolating and the document says not to use it.
+// The range the cubic was fitted over. Outside it the deviation is frozen at whichever
+// boundary was crossed and applied as a constant offset, because a cubic extrapolates
+// badly: at a raw 130 the fitted curves ask for corrections spanning -0.8 to +4.0 C
+// across the chain, which is the polynomial running away rather than sensor behaviour.
 static const double CALIBRATION_MIN_C = 0.0;
 static const double CALIBRATION_MAX_C = 100.0;
 // Confidence bands from the document: valid to 70 C, degraded to 85 C, indicative above.
@@ -36,7 +39,9 @@ enum CalibrationQuality {
   CALIBRATION_QUALITY_VALID,
   CALIBRATION_QUALITY_DEGRADED,
   CALIBRATION_QUALITY_INDICATIVE,
-  CALIBRATION_QUALITY_OUT_OF_RANGE
+  // Outside the fitted range: the sensor's offset has been corrected, but only with the
+  // boundary value held constant. Not a calibrated temperature.
+  CALIBRATION_QUALITY_OFFSET_ONLY
 };
 
 struct SensorCalibration {

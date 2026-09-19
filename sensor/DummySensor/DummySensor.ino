@@ -19,6 +19,16 @@
 // CDCOnBoot=cdc matters: without it Serial goes to the UART0 pins, not the USB cable,
 // and the board looks mute.
 //
+// Li-ion monitoring -- a 2:1 divider from the cell to GPIO3 (ADC1_CH3):
+//
+//   BAT+ ──100k──┬──100k── GND        and 100nF from the tap to GND
+//                └── GPIO3
+//
+// ADC2 is unusable while WiFi runs, so the pin has to be one of GPIO0..4; GPIO2 is a
+// strapping pin, leaving 0, 1, 3, 4. At 12 dB attenuation the ADC reads to about 2.5 V,
+// and 4.2 V through a 2:1 divider is 2.10 V, so a fully charged cell sits inside the range
+// with headroom for the 4.25-4.3 V a charger may briefly present.
+//
 // DS18B20 wiring -- flat face towards you, legs down: pin 1 GND, pin 2 DQ, pin 3 VDD.
 // Several sensors share one bus: every DQ to the same pin, one 4.7k pull-up for the bus
 // as a whole, not one per sensor. They are found and read by ROM address, so nothing has
@@ -38,6 +48,8 @@
 #include <esp_wifi.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include "Calibration.h"
 
 // The access point is pinned to channel 1 and ESP-NOW cannot cross channels, so every
@@ -106,6 +118,51 @@ static const uint32_t ACK_TIMEOUT_MS = 500;
 // reported rather than silently dropped.
 static const size_t FRAME_BYTES = 250;
 
+// --- battery ---------------------------------------------------------------------------
+static const uint8_t BATTERY_ADC_PIN = 3;          // ADC1_CH3
+// Divider ratio, cell volts per pin volt. Trim this against a meter rather than trusting
+// the resistors: 1% parts alone leave about 2% of ratio error, which at 4.2 V is 80 mV.
+static const float BATTERY_DIVIDER_RATIO = 2.0f;
+// The ADC is noisy, especially near a transmitting radio. Averaged in the conversion
+// window, which is the one moment nothing is on the air.
+static const uint8_t BATTERY_SAMPLES = 16;
+// Below this there is no cell on the divider. Measured: an unwired input on this chip
+// floats around 315 mV at the pin, which is 630 mV through the divider -- not the near-zero
+// a first guess assumed, and enough to clear a 500 mV threshold and be reported as a real,
+// critically-flat battery. The boundary is set well clear of that instead.
+//
+// 2.0 V is safe on the other side too: a protected Li-ion pack cuts off around 2.5-3.0 V
+// and an unprotected cell is already damaged below 2.5 V, so no cell worth reporting ever
+// reads this low. The gap between a floating 0.63 V and a dead-flat 2.5 V is wide and
+// nothing legitimate sits in it.
+static const uint16_t BATTERY_ABSENT_BELOW_MV = 2000;
+// Nominal Li-ion limits, for the flag only; the millivolts are always reported as measured.
+static const uint16_t BATTERY_LOW_MV = 3400;
+
+static uint16_t batteryMilliVolts = 0;
+static bool batteryPresent = false;
+
+// --- sleep -----------------------------------------------------------------------------
+// The BOOT button. Active low with a pull-up, and a strapping pin only at reset -- after
+// boot it is an ordinary input.
+static const uint8_t BUTTON_PIN = 9;
+static const uint32_t BUTTON_DEBOUNCE_MS = 50;
+static const uint32_t BUTTON_POLL_MS = 5;
+static const uint64_t SLEEP_DURATION_US = 60ULL * 1000000ULL;
+
+// LIGHT sleep, not deep, and the button is what forces that choice. On the ESP32-C3
+// SOC_GPIO_DEEP_SLEEP_WAKE_VALID_GPIO_MASK is GPIO0..GPIO5 only, so GPIO9 cannot wake the
+// chip from deep sleep at all -- the timer would work and the second press would not.
+// Light sleep takes a wake source on any GPIO.
+//
+// It also keeps RAM, which matters more than the power does here. Deep sleep restarts the
+// program, so the sequence number would return to 0 on every wake: the service would read
+// a counter reset every minute and the delivery-ratio measurement would be worthless.
+// Across light sleep the sequence, the counters and the discovered sensors all survive.
+//
+// The cost is current: roughly 130 uA against ~5 uA for deep sleep. On USB power that is
+// not a consideration; on a battery it would be the deciding one.
+
 static const uint32_t REPORT_INTERVAL_MS = 5000;
 // The bus is re-searched this often, so a sensor added or removed while running is picked
 // up without a reset. A search costs a few milliseconds and only ever runs between
@@ -163,6 +220,18 @@ static unsigned long lastReport = 0;
 static unsigned long lastRescan = 0;
 static bool ledLit = false;
 
+static bool buttonWasDown = false;
+static unsigned long buttonSettledAt = 0;
+// Set by the button, acted on at a clean point: never mid-transmission, so no frame is
+// abandoned half-sent and the sequence stays consistent.
+static bool sleepRequested = false;
+static uint32_t sleepCount = 0;
+// Kept for the periodic report, not just logged once. USB Serial/JTAG does not survive
+// light sleep -- the host sees a disconnect -- so a message printed the instant the chip
+// wakes is usually lost before the port is reattached. Carrying it in the 5 s report means
+// the wake reason is still readable afterwards.
+static const char * lastWakeReason = "never slept";
+
 void setLed(bool lit) {
   digitalWrite(LED_PIN, (lit == LED_ACTIVE_LOW) ? LOW : HIGH);
 }
@@ -178,6 +247,20 @@ void transmitCurrent() {
   ackArrived = false;
   attemptSentAt = millis();
   esp_now_send(gatewayMac, (const uint8_t *) currentPayload, currentLength);
+}
+
+// Averaged millivolts at the cell, or 0 when nothing is wired to the divider.
+// analogReadMilliVolts applies this chip's eFuse ADC calibration; raw counts on a C3 are
+// several percent out and non-linear at the ends.
+void sampleBattery() {
+  uint32_t total = 0;
+  for (uint8_t sample = 0; sample < BATTERY_SAMPLES; sample++) {
+    total += analogReadMilliVolts(BATTERY_ADC_PIN);
+  }
+  uint32_t atPin = total / BATTERY_SAMPLES;
+  uint32_t atCell = (uint32_t) (atPin * BATTERY_DIVIDER_RATIO);
+  batteryPresent = atCell >= BATTERY_ABSENT_BELOW_MV;
+  batteryMilliVolts = batteryPresent ? (uint16_t) atCell : 0;
 }
 
 float syntheticCelsius(uint32_t readingNumber) {
@@ -333,23 +416,10 @@ void rejectSentinelReadings() {
   }
 }
 
-void setup() {
-  // Lit immediately, before anything that could hang: the LED alone says the app booted.
-  pinMode(LED_PIN, OUTPUT);
-  setLed(true);
-
-  Serial.begin(SERIAL_BAUD);
-  delay(USB_SETTLE_MS);
-  Serial.println();
-  Serial.println("=== DS18B20 ESP-NOW sensor ===");
-  Serial.printf("reset reason=%d\n", (int) esp_reset_reason());
-
-  sensors.begin();
-  sensors.setWaitForConversion(false);   // never block the loop for 750 ms
-  discoverSensors();
-
-  Serial.flush();
-
+// Brings WiFi and ESP-NOW up. Called at boot and again after every light sleep, because
+// the radio is taken down before sleeping: light sleep with the modem running is not
+// something the driver promises to survive.
+void startRadio(bool verbose) {
   WiFi.mode(WIFI_STA);
   // ESP-NOW only: never associate. An association would drag the radio onto the access
   // point's channel, which is the one thing that must not change here.
@@ -368,16 +438,118 @@ void setup() {
   peer.channel = ESPNOW_CHANNEL;
   peer.encrypt = false;
   esp_err_t peerAdded = esp_now_add_peer(&peer);
-  Serial.printf("peer %02x:%02x:%02x:%02x:%02x:%02x: %s\n",
-                gatewayMac[0], gatewayMac[1], gatewayMac[2],
-                gatewayMac[3], gatewayMac[4], gatewayMac[5], esp_err_to_name(peerAdded));
+  if (verbose) {
+    Serial.printf("peer %02x:%02x:%02x:%02x:%02x:%02x: %s\n",
+                  gatewayMac[0], gatewayMac[1], gatewayMac[2],
+                  gatewayMac[3], gatewayMac[4], gatewayMac[5], esp_err_to_name(peerAdded));
+    uint8_t primary = 0;
+    wifi_second_chan_t second;
+    esp_wifi_get_channel(&primary, &second);
+    Serial.printf("radio on channel %u, my MAC %s\n", primary, WiFi.macAddress().c_str());
+    Serial.flush();
+  }
+}
 
-  uint8_t primary = 0;
-  wifi_second_chan_t second;
-  esp_wifi_get_channel(&primary, &second);
-  Serial.printf("radio on channel %u, my MAC %s\n", primary, WiFi.macAddress().c_str());
+void stopRadio() {
+  esp_now_deinit();
+  WiFi.mode(WIFI_OFF);
+}
+
+// A debounced press, reported once on the way down. A level is only accepted once it has
+// held for the debounce interval, so contact bounce cannot register as several presses.
+bool buttonPressed(unsigned long now) {
+  bool down = digitalRead(BUTTON_PIN) == LOW;
+  if (down == buttonWasDown) {
+    buttonSettledAt = now;
+    return false;
+  }
+  if (now - buttonSettledAt < BUTTON_DEBOUNCE_MS) {
+    return false;
+  }
+  buttonWasDown = down;
+  buttonSettledAt = now;
+  return down;
+}
+
+// Sleeping while the button is still held would wake the chip again immediately, since the
+// GPIO wake source is a level and not an edge. Same on the way out: the button is still
+// down at the moment it wakes the chip.
+void waitForButtonRelease() {
+  unsigned long releasedSince = millis();
+  while (millis() - releasedSince < BUTTON_DEBOUNCE_MS) {
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      releasedSince = millis();
+    }
+    delay(BUTTON_POLL_MS);   // delay() yields, so the watchdog stays fed
+  }
+  buttonWasDown = false;
+  buttonSettledAt = millis();
+}
+
+void enterLightSleep() {
+  sleepCount++;
+  Serial.printf("button -> light sleep for %llu s (press again to wake early)\n",
+                SLEEP_DURATION_US / 1000000ULL);
   Serial.flush();
 
+  setLed(false);                  // dark while asleep, so the state is visible
+  waitForButtonRelease();
+  stopRadio();
+
+  esp_sleep_enable_timer_wakeup(SLEEP_DURATION_US);
+  // Low level, because the button pulls the pin down. Any GPIO can do this in light
+  // sleep; in deep sleep the C3 would allow only GPIO0..5, which is why this is light.
+  gpio_wakeup_enable((gpio_num_t) BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+
+  esp_light_sleep_start();         // execution resumes here, with RAM intact
+
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  gpio_wakeup_disable((gpio_num_t) BUTTON_PIN);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+
+  startRadio(false);
+  if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+    lastWakeReason = "button";
+    waitForButtonRelease();        // it is still held at this instant
+  } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+    lastWakeReason = "timer";
+  } else {
+    lastWakeReason = "other";
+  }
+  Serial.printf("woke on the %s\n", lastWakeReason);
+  Serial.flush();
+
+  sleepRequested = false;
+  // The clock ran on through sleep, so the rescan and report deadlines are long past.
+  // Rebase them rather than letting both fire immediately on the first loop back.
+  unsigned long now = millis();
+  lastRescan = now;
+  lastReport = now;
+  startConversion(now);
+}
+
+void setup() {
+  // Lit immediately, before anything that could hang: the LED alone says the app booted.
+  pinMode(LED_PIN, OUTPUT);
+  setLed(true);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  // 11db is the core's name for the 12 dB setting: about 0..2.5 V at the pin.
+  analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
+
+  Serial.begin(SERIAL_BAUD);
+  delay(USB_SETTLE_MS);
+  Serial.println();
+  Serial.println("=== DS18B20 ESP-NOW sensor ===");
+  Serial.printf("reset reason=%d\n", (int) esp_reset_reason());
+
+  sensors.begin();
+  sensors.setWaitForConversion(false);   // never block the loop for 750 ms
+  discoverSensors();
+
+  Serial.flush();
+
+  startRadio(true);
   startConversion(millis());
 }
 
@@ -419,8 +591,13 @@ uint8_t readFrame() {
 // Anything that does not fit is counted rather than quietly forgotten.
 void buildFrame() {
   omittedFromFrame = 0;
-  int written = snprintf(currentPayload, FRAME_BYTES, "{\"seq\":%lu,\"s\":[",
+  int written = snprintf(currentPayload, FRAME_BYTES, "{\"seq\":%lu,", 
                          (unsigned long) sequence);
+  if (batteryPresent) {
+    written += snprintf(currentPayload + written, FRAME_BYTES - written,
+                        "\"v\":%.3f,", batteryMilliVolts / 1000.0f);
+  }
+  written += snprintf(currentPayload + written, FRAME_BYTES - written, "\"s\":[");
   bool first = true;
   for (uint8_t index = 0; index < sensorCount; index++) {
     SensorSlot & slot = slots[index];
@@ -463,11 +640,16 @@ void buildFrame() {
 }
 
 void buildSyntheticFrame() {
-  currentLength = (uint8_t) snprintf(currentPayload, FRAME_BYTES,
-                                     "{\"seq\":%lu,\"s\":[{\"id\":\"none\",\"t\":%.2f,"
-                                     "\"sim\":1}]}",
-                                     (unsigned long) sequence,
-                                     syntheticCelsius(sequence));
+  int written = snprintf(currentPayload, FRAME_BYTES, "{\"seq\":%lu,",
+                         (unsigned long) sequence);
+  if (batteryPresent) {
+    written += snprintf(currentPayload + written, FRAME_BYTES - written,
+                        "\"v\":%.3f,", batteryMilliVolts / 1000.0f);
+  }
+  written += snprintf(currentPayload + written, FRAME_BYTES - written,
+                      "\"s\":[{\"id\":\"none\",\"t\":%.2f,\"sim\":1}]}",
+                      syntheticCelsius(sequence));
+  currentLength = (uint8_t) written;
 }
 
 // Resolves the reading in flight: acknowledged, worth another try, or given up on.
@@ -508,10 +690,24 @@ void serviceAcknowledgement(unsigned long now) {
 void loop() {
   unsigned long now = millis();
 
+  if (buttonPressed(now)) {
+    sleepRequested = true;
+  }
+  // Acted on only between frames: nothing is in flight here, so no frame is abandoned
+  // half-sent and the sequence number stays continuous across the sleep.
+  if (sleepRequested && !awaitingAck) {
+    enterLightSleep();
+    return;
+  }
+
   if (phase == PHASE_CONVERTING) {
     if ((long) (now - conversionReadyAt) < 0) {
       return;                        // still converting
     }
+    // Sampled here rather than anywhere else: the conversion window is the one stretch
+    // where the radio is quiet, and ADC noise near a transmitting radio is visible.
+    sampleBattery();
+
     if (sensorCount == 0) {
       buildSyntheticFrame();
     } else if (readFrame() == 0) {
@@ -538,11 +734,20 @@ void loop() {
   if (now - lastReport >= REPORT_INTERVAL_MS) {
     lastReport = now;
     uint32_t resolved = delivered + failedReadings;
+    char batteryText[24];
+    if (!batteryPresent) {
+      snprintf(batteryText, sizeof(batteryText), "absent");
+    } else {
+      snprintf(batteryText, sizeof(batteryText), "%.3fV%s", batteryMilliVolts / 1000.0f,
+               batteryMilliVolts < BATTERY_LOW_MV ? " LOW" : "");
+    }
     Serial.printf("sensors=%u seq=%lu delivered=%lu failed=%lu invalid=%lu empty=%lu "
-                  "retx=%lu (%.2f retx/frame, %.2f frames/s) uptime=%lus\n",
+                  "retx=%lu sleeps=%lu wake=%s batt=%s (%.2f retx/frame, %.2f frames/s) "
+                  "uptime=%lus\n",
                   sensorCount, (unsigned long) sequence, (unsigned long) delivered,
                   (unsigned long) failedReadings, (unsigned long) invalidReadings,
                   (unsigned long) emptyFrames, (unsigned long) retransmissions,
+                  (unsigned long) sleepCount, lastWakeReason, batteryText,
                   resolved ? (double) retransmissions / resolved : 0.0,
                   now ? resolved * 1000.0 / now : 0.0, now / 1000);
     for (uint8_t index = 0; index < sensorCount; index++) {
