@@ -71,9 +71,9 @@ Refreshing every second.</div>
     <div class="note" id="lostNote">in the window</div>
   </div>
   <div class="card">
-    <div class="label">rate</div>
-    <div class="value" id="rate">&ndash;</div>
-    <div class="note">packets/s arriving</div>
+    <div class="label">last packet</div>
+    <div class="value" id="lastPacket">&ndash;</div>
+    <div class="note" id="lastPacketNote">ago</div>
   </div>
   <div class="card">
     <div class="label">battery</div>
@@ -113,13 +113,17 @@ const ESPNOW = "/espnow";
 // The dummy sensor's MAC. Left empty would work too -- the page falls back to whichever
 // source is transmitting -- but naming it keeps the reading honest if another node appears.
 const SENSOR = "90:da:72:87:58:80";
-// Short window on purpose: at 10 packets/s this is ~300 samples, enough to mean something
-// and responsive enough that unplugging the sensor shows within seconds. The service's
-// default is 600 s, which would be far too slow to watch live.
-const WINDOW_SECONDS = 30;
+// The node sends one frame per ~10 s now, so a 30 s window would hold three samples and a
+// single lost frame would read as 33% loss. Five minutes is about thirty frames: enough for
+// the ratio to mean something, still recent enough to reflect the link as it is.
+const WINDOW_SECONDS = 300;
+const CYCLE_SECONDS = 10;
+// Past this the node has missed at least one cycle, so say so rather than showing an age
+// that quietly grows.
+const STALE_CYCLES = 2.5;
 const REFRESH_MS = 1000;
 const MAX_BARS = 4;
-const STALE_AFTER_SECONDS = 5;
+const STALE_AFTER_SECONDS = CYCLE_SECONDS * STALE_CYCLES;
 
 const el = (id) => document.getElementById(id);
 
@@ -130,6 +134,27 @@ function setBanner(text, kind) {
   banner.className = "banner show " + kind;
 }
 
+// Seconds since the last frame arrived, refreshed every tick so it counts up visibly
+// between frames rather than sitting still for a whole cycle.
+function renderLastPacket(state) {
+  const value = el("lastPacket");
+  const note = el("lastPacketNote");
+  if (!state || typeof state.age_seconds !== "number") {
+    value.textContent = "–";
+    value.className = "value qunknown";
+    note.textContent = "nothing received";
+    note.className = "note alert";
+    return;
+  }
+  const age = state.age_seconds;
+  value.textContent = (age < 100 ? age.toFixed(1) : Math.round(age)) + " s";
+  const late = age > STALE_AFTER_SECONDS;
+  value.className = "value " + (late ? "q0" : "q4");
+  note.textContent = late ? "ago — frames are being missed"
+                          : "ago · seq " + state.last_seq;
+  note.className = late ? "note alert" : "note";
+}
+
 function renderLink(link, state) {
   const bars = el("bars");
   if (!link || link.bars === null || link.bars === undefined) {
@@ -138,7 +163,6 @@ function renderLink(link, state) {
     el("quality").textContent = link ? link.reason : "no packets";
     el("ratio").textContent = "–";
     el("lost").textContent = "–";
-    el("rate").textContent = "–";
     return;
   }
   bars.textContent = "●".repeat(link.bars) + "○".repeat(MAX_BARS - link.bars);
@@ -150,10 +174,10 @@ function renderLink(link, state) {
   el("lost").textContent = link.lost;
   el("lostNote").textContent = "over " + link.window_seconds + " s"
     + (link.resets ? ", " + link.resets + " reset" : "");
-  el("rate").textContent = (link.received / link.window_seconds).toFixed(1);
 
   const rows = [
     ["delivery ratio", (link.delivery_ratio * 100).toFixed(2) + "%"],
+    ["frames in window", link.received + " over " + link.window_seconds + " s"],
     ["received / expected", link.received + " / " + link.expected],
     ["lost in window", link.lost],
     ["largest single gap", link.largest_gap],
@@ -205,6 +229,7 @@ async function tick() {
     const packet = mac ? latest[mac] : null;
 
     renderLink(state ? state.link : null, state);
+    renderLastPacket(state);
     renderGateways(gateways);
     renderSensors(packet, mac);
     renderBattery(packet);
@@ -212,8 +237,8 @@ async function tick() {
     if (!state) {
       setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
     } else if (state.age_seconds > STALE_AFTER_SECONDS) {
-      setBanner(`No packet for ${state.age_seconds.toFixed(0)} s \u2014 sensor stopped, `
-                + "or the watchdog relay is held down.", "bad");
+      setBanner(`No frame for ${state.age_seconds.toFixed(0)} s against a ${CYCLE_SECONDS} s cycle — `
+                + "the node is missing cycles, asleep, or the relay is held down.", "bad");
     } else if (state.link && state.link.bars !== null && state.link.bars <= 1) {
       setBanner("Heavy packet loss. Check the gateway's ring drops below before blaming "
                 + "the radio.", "warn");
