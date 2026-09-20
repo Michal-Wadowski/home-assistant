@@ -1,4 +1,4 @@
-// DS18B20 sensor node for the ESP-NOW packet bus, on a ~10 second duty cycle.
+// DS18B20 sensor node for the ESP-NOW packet bus, on a one minute duty cycle.
 //
 //   this ESP32-C3 --ESP-NOW--> ESP8266 watchdog --HTTP--> espnow-service --> /home-assistant
 //
@@ -6,7 +6,7 @@
 //
 //   wake -> tell every sensor to convert -> sleep through the conversion (~800 ms)
 //        -> wake, read them -> radio on -> transmit, retrying -> radio off
-//        -> sleep CYCLE_SECONDS -> repeat
+//        -> sleep CYCLE_SECONDS (60 s) -> repeat
 //
 // Both waits are real light sleep, so the chip is only awake for the conversion command,
 // the reads and the transmission. The radio is up only for the transmission itself.
@@ -76,7 +76,7 @@ static const uint8_t TX_POWER_STEPS = sizeof(TX_POWER_LADDER) / sizeof(TX_POWER_
 
 // --- duty cycle ------------------------------------------------------------------------
 static const uint64_t MICROSECONDS_PER_SECOND = 1000000ULL;
-static const uint32_t CYCLE_SECONDS = 10;
+static const uint32_t CYCLE_SECONDS = 60;
 // 12-bit conversion takes 750 ms; the margin covers a slow part. Slept through, not waited.
 static const uint32_t CONVERSION_MS = 750;
 static const uint32_t CONVERSION_MARGIN_MS = 60;
@@ -132,22 +132,11 @@ static const uint32_t ACK_POLL_MS = 2;
 // id, corrected and raw each. Anything that does not fit is counted, never dropped quietly.
 static const size_t FRAME_BYTES = 250;
 
-// --- LED ------------------------------------------------------------------------------
-// The blue LED is the only channel when no USB is attached, so the patterns are distinct:
-//
-//   N short blinks, then a pause   just booted, N is why. ONCE is normal; REPEATING is a
-//                                  reset loop and N names the cause. 1 = power-on,
-//                                  9 = BROWNOUT, 14 = power glitch, 4 = panic,
-//                                  5/6/7 = a watchdog, 11 = reset by USB, 3 = software.
-//                                  Nine repeating means fix the supply.
-//   one short blink per cycle      a frame was delivered and acknowledged.
-//   double blink                   a frame was not acknowledged.
-static const uint8_t LED_PIN = 8;
-static const bool LED_ACTIVE_LOW = true;
-static const uint16_t LED_REASON_BLINK_MS = 150;
-static const uint16_t LED_REASON_PAUSE_MS = 1200;
-static const uint16_t LED_OK_BLINK_MS = 40;
-static const uint16_t LED_FAIL_BLINK_MS = 60;
+// GPIO8 carries the board's blue LED and is deliberately never configured. Left as an
+// input at reset it is high-Z, the LED has no path to ground and draws nothing. It used to
+// blink the reset reason so a standalone board could say why it restarted; that diagnosis
+// now rides in the frame as "r" instead, which reaches the web page rather than needing
+// someone stood over the board counting flashes.
 
 // The BOOT button. Active low with a pull-up, and a strapping pin only at reset. It is a
 // wake source now rather than a control: a press during the idle sleep starts the next
@@ -157,7 +146,14 @@ static const uint8_t BUTTON_PIN = 9;
 static const uint32_t BUTTON_DEBOUNCE_MS = 50;
 static const uint32_t BUTTON_POLL_MS = 5;
 
+// Only paid when a host is actually attached. Standalone the console is never started at
+// all: Serial.begin() brings up the USB Serial/JTAG peripheral, which wants a 48 MHz clock
+// and costs milliamps for every millisecond the node is awake. HWCDC::write() and flush()
+// both return early when the buffer was never allocated, so every Serial call in this file
+// is a safe no-op in that state -- the logging stays readable in the source and costs
+// nothing on a battery.
 static const uint32_t USB_SETTLE_MS = 2000;
+static bool consoleEnabled = false;
 static const int SERIAL_BAUD = 115200;
 
 OneWire oneWire(ONE_WIRE_PIN);
@@ -176,6 +172,9 @@ static SensorSlot slots[SENSOR_COUNT];
 // Survive resets, so a boot loop is countable even when no packet escapes.
 RTC_DATA_ATTR static uint32_t bootCount = 0;
 RTC_DATA_ATTR static uint8_t txPowerStep = 0;
+// Carried into the frame, so why the node restarted is visible on the web page. This is
+// what replaced blinking it out on the LED.
+static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
 
 // SEQUENCE NUMBER POLICY. The number identifies a frame, not a transmission: every
 // retransmission reuses it, so the service does not count retries as extra packets and the
@@ -198,27 +197,8 @@ static volatile bool ackWasSuccess = false;
 static char framePayload[FRAME_BYTES];
 static uint8_t frameLength = 0;
 static const char * lastWakeReason = "boot";
-// Remembered from the boot-time bus search so it can be repeated in every report. The
-// boot log scrolls past in a second; a probe you have just plugged in needs its address
-// readable whenever you happen to look.
-static char unlistedRom[FULL_ID_CHARS] = "";
-static uint8_t unlistedCount = 0;
 static unsigned long lastSleepMs = 0;
 static int lastSleepResult = 0;
-
-void setLed(bool lit) {
-  digitalWrite(LED_PIN, (lit == LED_ACTIVE_LOW) ? LOW : HIGH);
-}
-
-// delay() yields on this core, so the watchdog stays fed through these.
-void ledBlink(uint8_t times, uint16_t onMs, uint16_t offMs) {
-  for (uint8_t blink = 0; blink < times; blink++) {
-    setLed(true);
-    delay(onMs);
-    setLed(false);
-    delay(offMs);
-  }
-}
 
 void romText(const uint8_t * rom, char * out, uint8_t bytes) {
   for (uint8_t index = 0; index < bytes; index++) {
@@ -273,6 +253,8 @@ void bindSensors() {
     }
     // The calibration document's own vectors, run here on this hardware. Passing them
     // proves the double-precision Horner on this chip matches the reference.
+    // Kept, because it is a safety check and not logging: it stops a broken calibration
+    // being applied. Silent when it passes.
     double worstError = 0.0;
     if (calibrationSelfTest(*slot.calibration, &worstError)) {
       Serial.printf("calibrated, self-test worst %.6f C\n", worstError);
@@ -283,43 +265,6 @@ void bindSensors() {
       slot.calibration = NULL;
     }
   }
-  Serial.flush();
-}
-
-// INFORMATIONAL ONLY. The bus is searched once at boot and any ROM that is not in
-// SENSOR_ROMS is printed, so a newly attached sensor's address can be copied into the list.
-// This changes nothing about what is read: reading is strictly from the hardcoded list, so
-// a sensor stays absent from the frame until its address is added deliberately. Without
-// this there is no way to learn the address of a probe you have just plugged in.
-void logUnlistedSensors() {
-  uint8_t rom[CALIBRATION_ROM_BYTES];
-  uint8_t found = 0;
-  uint8_t unlisted = 0;
-  oneWire.reset_search();
-  while (oneWire.search(rom)) {
-    found++;
-    bool listed = false;
-    for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
-      if (memcmp(rom, SENSOR_ROMS[index], CALIBRATION_ROM_BYTES) == 0) {
-        listed = true;
-      }
-    }
-    if (listed) {
-      continue;
-    }
-    unlisted++;
-    char text[FULL_ID_CHARS];
-    romText(rom, text, CALIBRATION_ROM_BYTES);
-    strncpy(unlistedRom, text, sizeof(unlistedRom) - 1);   // keep the last one for reports
-    Serial.printf("  ON THE BUS BUT NOT IN SENSOR_ROMS: %s\n", text);
-    Serial.printf("    add as {0x%c%c, 0x%c%c, 0x%c%c, 0x%c%c, 0x%c%c, 0x%c%c, 0x%c%c, "
-                  "0x%c%c} to read it\n",
-                  text[0], text[1], text[2], text[3], text[4], text[5], text[6], text[7],
-                  text[8], text[9], text[10], text[11], text[12], text[13], text[14],
-                  text[15]);
-  }
-  unlistedCount = unlisted;
-  Serial.printf("bus search: %u device(s) present, %u not in the list\n", found, unlisted);
   Serial.flush();
 }
 
@@ -387,7 +332,29 @@ void waitForButtonRelease() {
 // opened the port. Plugging in to flash without a terminal running must count as tethered,
 // or the node sleeps and takes the port away again.
 bool tethered() {
-  return Serial.isPlugged();
+  return consoleEnabled;
+}
+
+// Brings the console up the first time a host is seen, and announces itself then rather
+// than at boot -- by the time anyone is reading, boot is long past.
+void enableConsoleIfPlugged() {
+  if (consoleEnabled || !Serial.isPlugged()) {
+    return;
+  }
+  consoleEnabled = true;
+  Serial.begin(SERIAL_BAUD);
+  delay(USB_SETTLE_MS);
+  Serial.printf("\n=== DS18B20 ESP-NOW sensor, %u s duty cycle ===\n", CYCLE_SECONDS);
+  Serial.printf("boot #%lu, reset reason %d, tx step %u of %u, USB plugged: waiting "
+                "instead of sleeping\n", (unsigned long) bootCount, (int) resetReason,
+                txPowerStep, TX_POWER_STEPS - 1);
+  for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
+    char full[FULL_ID_CHARS];
+    romText(slots[index].rom, full, CALIBRATION_ROM_BYTES);
+    Serial.printf("  %s  id=%-16s %s\n", full, slots[index].id,
+                  slots[index].calibration == NULL ? "uncalibrated" : "calibrated");
+  }
+  Serial.flush();
 }
 
 // One light sleep. Light and not deep for two reasons: deep-sleep GPIO wake on the C3 is
@@ -401,7 +368,6 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
     lastSleepResult = 0;
     unsigned long waitMs = (unsigned long) (microseconds / 1000ULL);
     unsigned long startedAt = millis();
-    setLed(false);
     while (millis() - startedAt < waitMs) {
       if (allowButtonWake && digitalRead(BUTTON_PIN) == LOW) {
         waitForButtonRelease();
@@ -422,7 +388,6 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
   // the dark level, both ends of the LED then at 3V3. GPIO9 keeps its pull-up, which is
   // required -- it is the wake source, and a released button conducts nothing.
   pinMode(ONE_WIRE_PIN, INPUT);
-  setLed(false);
 
   // The USB peripheral is always taken down, host attached or not. Leaving it up while a
   // host was connected seemed kinder for debugging, but light sleep disturbs the peripheral
@@ -430,9 +395,17 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
   // brought it up again. Ending and restarting it costs a re-enumeration per sleep and a
   // choppy console, which is a great deal better than no console at all. It also wants a
   // 48 MHz clock, so taking it down is what makes the sleep cheap in the first place.
-  Serial.flush();
-  Serial.end();
-  esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL, ESP_PD_OPTION_OFF);
+  if (consoleEnabled) {
+    Serial.flush();
+    Serial.end();
+  }
+  // The crystal is deliberately NOT powered down. It was added speculatively while chasing
+  // a 9 mA sleep current and never shown to help -- and it is only ever reached standalone,
+  // because tethered mode waits instead of sleeping. The first time it actually ran, the
+  // node completed eight cycles and then stopped: no reboot, no frames, simply gone, which
+  // is what failing to wake from light sleep looks like. Powering the crystal down lengthens
+  // wake-up and, if the wake timer's clock depends on it, can prevent waking at all. Not
+  // worth an unproven microamp against a node that stops.
   esp_sleep_enable_timer_wakeup(microseconds);
   if (allowButtonWake) {
     waitForButtonRelease();   // the wake source is a LEVEL, so a held button wakes at once
@@ -449,7 +422,9 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
     gpio_wakeup_disable((gpio_num_t) BUTTON_PIN);
   }
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-  Serial.begin(SERIAL_BAUD);
+  if (consoleEnabled) {
+    Serial.begin(SERIAL_BAUD);
+  }
 
   if (cause == ESP_SLEEP_WAKEUP_GPIO) {
     lastWakeReason = "button";
@@ -556,6 +531,10 @@ void buildFrame() {
     written += snprintf(framePayload + written, FRAME_BYTES - written,
                         "\"v\":%.3f,", batteryMilliVolts / 1000.0f);
   }
+  // Ahead of the sensor list so they are never the fields an overflow drops: 9 is a
+  // brownout, and a boot count that keeps climbing is a node resetting in a loop.
+  written += snprintf(framePayload + written, FRAME_BYTES - written,
+                      "\"b\":%lu,\"r\":%d,", (unsigned long) bootCount, (int) resetReason);
   written += snprintf(framePayload + written, FRAME_BYTES - written, "\"s\":[");
 
   bool first = true;
@@ -646,10 +625,6 @@ void report() {
                 resolved ? (double) retransmissions / resolved : 0.0,
                 lastWakeReason, lastSleepMs, lastSleepResult, batteryText,
                 millis() / 1000);
-  if (unlistedCount > 0) {
-    Serial.printf("  %u sensor(s) on the bus are NOT in SENSOR_ROMS, e.g. %s\n",
-                  unlistedCount, unlistedRom);
-  }
   for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
     SensorSlot & slot = slots[index];
     Serial.printf("  %-16s %s raw=%.2f t=%.2f (%+.2f)%s\n", slot.id,
@@ -661,43 +636,35 @@ void report() {
 }
 
 void setup() {
-  // Lit immediately, before anything that could hang: the LED alone says the app booted.
-  pinMode(LED_PIN, OUTPUT);
-  setLed(true);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   // 11db is the core's name for the 12 dB setting: about 0..2.5 V at the pin.
   analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
 
   // Read before anything touches the radio: if the last reset was the supply giving way,
   // this boot transmits at a lower power than the one that failed.
-  esp_reset_reason_t resetReason = esp_reset_reason();
+  resetReason = esp_reset_reason();
   if ((resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_PWR_GLITCH)
       && txPowerStep + 1 < TX_POWER_STEPS) {
     txPowerStep++;
   }
-
-  Serial.begin(SERIAL_BAUD);
-  delay(USB_SETTLE_MS);
-  Serial.println();
-  Serial.println("=== DS18B20 ESP-NOW sensor, 10 s duty cycle ===");
   bootCount++;
-  Serial.printf("boot #%lu, reset reason %d, tx power step %u of %u, %s\n",
-                (unsigned long) bootCount, (int) resetReason, txPowerStep,
-                TX_POWER_STEPS - 1,
-                tethered() ? "USB plugged: waiting instead of sleeping"
-                           : "standalone: real light sleep");
+
+  // The console is NOT decided here. Checking isPlugged() at boot races USB enumeration:
+  // the host has usually not finished when setup() runs, so the check said "standalone",
+  // the console was never started, and a tethered board stayed mute for its whole session.
+  // enableConsoleIfPlugged() is called from the loop instead, so the console appears within
+  // a cycle of a cable going in -- and a battery node never pays a settling delay for a
+  // host that is not there.
 
   sensors.begin();
   sensors.setWaitForConversion(false);   // conversions are slept through, never waited on
   bindSensors();
-  logUnlistedSensors();
-
-  // Blink the reset reason out, so a board with no USB can still say why it restarted.
-  ledBlink((uint8_t) resetReason, LED_REASON_BLINK_MS, LED_REASON_BLINK_MS);
-  delay(LED_REASON_PAUSE_MS);
 }
 
 void loop() {
+  // Cheap: one register read until a cable actually appears.
+  enableConsoleIfPlugged();
+
   // One duty cycle per call. Sequential on purpose: every wait here is a sleep, so there
   // is nothing to interleave and the order of events is the program.
 
@@ -721,10 +688,8 @@ void loop() {
     stopRadio();
     if (ok) {
       delivered++;
-      ledBlink(1, LED_OK_BLINK_MS, 0);
     } else {
       failedFrames++;
-      ledBlink(2, LED_FAIL_BLINK_MS, LED_FAIL_BLINK_MS);
     }
     sequence++;                  // resolved either way; a lost frame leaves a real gap
   }
