@@ -1,4 +1,4 @@
-// DS18B20 sensor node for the ESP-NOW packet bus, on a one minute duty cycle.
+// DS18B20 sensor node for the ESP-NOW packet bus, on a ~10 second duty cycle.
 //
 //   this ESP32-C3 --ESP-NOW--> ESP8266 watchdog --HTTP--> espnow-service --> /home-assistant
 //
@@ -6,7 +6,7 @@
 //
 //   wake -> tell every sensor to convert -> sleep through the conversion (~800 ms)
 //        -> wake, read them -> radio on -> transmit, retrying -> radio off
-//        -> sleep CYCLE_SECONDS (60 s) -> repeat
+//        -> sleep CYCLE_SECONDS -> repeat
 //
 // Both waits are real light sleep, so the chip is only awake for the conversion command,
 // the reads and the transmission. The radio is up only for the transmission itself.
@@ -51,6 +51,8 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
+#include <esp_netif.h>
+#include <esp_event.h>
 #include <driver/gpio.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -69,14 +71,14 @@ static uint8_t gatewayMac[] = {0x68, 0xC6, 0x3A, 0xD1, 0x91, 0x18};
 // so a board on a weak supply settles where it can hold instead of rebooting forever. A
 // mitigation, not a cure: the fix is bulk capacitance and a supply good for ~350 mA peaks.
 // This module already boot-looped at the stock 20 dBm, which is why 8.5 is the top rung.
-static const wifi_power_t TX_POWER_LADDER[] = {
-  WIFI_POWER_8_5dBm, WIFI_POWER_7dBm, WIFI_POWER_5dBm, WIFI_POWER_2dBm, WIFI_POWER_MINUS_1dBm
-};
-static const uint8_t TX_POWER_STEPS = sizeof(TX_POWER_LADDER) / sizeof(TX_POWER_LADDER[0]);
+// Quarter-dBm, the unit esp_wifi_set_max_tx_power takes: 8.5, 7, 5, 2 and -1 dBm.
+static const int8_t TX_POWER_DBM_QUARTERS[] = {34, 28, 20, 8, -4};
+static const uint8_t TX_POWER_STEPS =
+  sizeof(TX_POWER_DBM_QUARTERS) / sizeof(TX_POWER_DBM_QUARTERS[0]);
 
 // --- duty cycle ------------------------------------------------------------------------
 static const uint64_t MICROSECONDS_PER_SECOND = 1000000ULL;
-static const uint32_t CYCLE_SECONDS = 60;
+static const uint32_t CYCLE_SECONDS = 10;
 // 12-bit conversion takes 750 ms; the margin covers a slow part. Slept through, not waited.
 static const uint32_t CONVERSION_MS = 750;
 static const uint32_t CONVERSION_MARGIN_MS = 60;
@@ -109,6 +111,16 @@ static const float SENSOR_MAX_VALID_C = 125.0f;
 
 // --- battery ---------------------------------------------------------------------------
 static const uint8_t BATTERY_ADC_PIN = 3;          // ADC1_CH3
+// The divider's low end, if it is taken to a GPIO instead of GND. Held as an input
+// (high-Z) except for the moment of the reading, when it is driven LOW -- so the divider
+// conducts only while it is being measured instead of 4.2/200k = 21 uA every second of
+// every day. That is about a tenth of the measured 200 uA sleep current, and the only part
+// of it firmware can do anything about.
+//
+// Harmless if the divider is still wired to GND: this pin is then connected to nothing and
+// driving it changes no current anywhere. GPIO4 has no strapping role, is not a flash pin
+// and is not the USB pair.
+static const uint8_t BATTERY_DIVIDER_GND_PIN = 4;
 // Cell volts per pin volt. Trim against a meter rather than trusting the resistors: 1%
 // parts leave about 2% of ratio error, which at 4.2 V is 80 mV.
 static const float BATTERY_DIVIDER_RATIO = 2.0f;
@@ -128,6 +140,19 @@ static const uint8_t MAX_RETRANSMISSIONS = 10;
 // still in flight, overlapping transmissions and misattributing their callbacks.
 static const uint32_t ACK_TIMEOUT_MS = 500;
 static const uint32_t ACK_POLL_MS = 2;
+// Exponential backoff between retransmissions: 0.1 s, 0.2 s, 0.4 s ... doubling and held
+// at 10 s. Retrying immediately is the wrong move on a link that is actually struggling --
+// every attempt triggers a fresh MAC-layer burst, and hammering a busy or faded channel
+// makes it worse rather than better. Backing off gives whatever is in the way time to
+// clear, and costs nothing when the first attempt succeeds, which is the usual case.
+//
+// With MAX_RETRANSMISSIONS at 10 the delays run 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, then
+// 10, 10, 10 -- about 42 s of backoff in the worst case, plus up to 500 ms per attempt
+// waiting for the callback. A frame that has to use all of it therefore stretches its
+// cycle to roughly a minute; the next cycle simply starts late. Lower MAX_RETRANSMISSIONS
+// to bound that if a late frame is worse than a lost one.
+static const uint32_t RETRY_BACKOFF_FIRST_MS = 100;
+static const uint32_t RETRY_BACKOFF_MAX_MS = 10000;
 // The ESP-NOW payload limit, which caps how many sensors fit in a frame: roughly six with
 // id, corrected and raw each. Anything that does not fit is counted, never dropped quietly.
 static const size_t FRAME_BYTES = 250;
@@ -153,6 +178,9 @@ static const uint32_t BUTTON_POLL_MS = 5;
 // is a safe no-op in that state -- the logging stays readable in the source and costs
 // nothing on a battery.
 static const uint32_t USB_SETTLE_MS = 2000;
+// How long a real boot waits to see a USB host before committing to deep sleep. Paid once
+// per power-on, never on a deep-sleep wake, so it costs a battery node nothing.
+static const uint32_t USB_DETECT_MS = 1500;
 static bool consoleEnabled = false;
 static const int SERIAL_BAUD = 115200;
 
@@ -170,8 +198,18 @@ struct SensorSlot {
 static SensorSlot slots[SENSOR_COUNT];
 
 // Survive resets, so a boot loop is countable even when no packet escapes.
+// Deep sleep restarts the program, so everything that must outlive a cycle lives in RTC
+// memory. It survives deep sleep and a reset; it does NOT survive a power cut, which is
+// exactly the right boundary -- a cold start should look like a cold start.
 RTC_DATA_ATTR static uint32_t bootCount = 0;
 RTC_DATA_ATTR static uint8_t txPowerStep = 0;
+// The sequence number now HAS to be here. Without it every cycle would restart at 0, the
+// service would read a counter reset every ten seconds, and the delivery-ratio measurement
+// would be worthless -- which is the reason light sleep was chosen in the first place.
+RTC_DATA_ATTR static uint32_t sequenceStore = 0;
+// The last reset that was not a deep-sleep wake. After deep sleep esp_reset_reason() always
+// says DEEPSLEEP, which would hide a brownout; this keeps the real one visible in the frame.
+RTC_DATA_ATTR static int lastRealResetReason = 0;
 // Carried into the frame, so why the node restarted is visible on the web page. This is
 // what replaced blinking it out on the LED.
 static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
@@ -180,7 +218,7 @@ static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
 // retransmission reuses it, so the service does not count retries as extra packets and the
 // delivery ratio stays honest. It advances once the frame is resolved, delivered or
 // definitively lost, so a lost frame leaves a gap the service reads as real loss.
-static uint32_t sequence = 0;
+#define sequence sequenceStore
 static uint32_t delivered = 0;
 static uint32_t failedFrames = 0;
 static uint32_t retransmissions = 0;
@@ -197,6 +235,12 @@ static volatile bool ackWasSuccess = false;
 static char framePayload[FRAME_BYTES];
 static uint8_t frameLength = 0;
 static const char * lastWakeReason = "boot";
+// How long the node was awake in the last cycle, radio and all. Sleep current only
+// matters against this: at a ten second cycle a few hundred milliseconds of radio at tens
+// of milliamps dwarfs ten seconds at 200 uA, so this is the number that decides whether
+// chasing sleep current is worth anything.
+static unsigned long lastAwakeMs = 0;
+static unsigned long awakeSince = 0;
 static unsigned long lastSleepMs = 0;
 static int lastSleepResult = 0;
 
@@ -274,13 +318,32 @@ void onSent(const esp_now_send_info_t * info, esp_now_send_status_t status) {
   ackArrived = true;
 }
 
+// ESP-NOW rides on the WiFi MAC, so the driver must be initialised and started -- that
+// part cannot be skipped. Everything ABOVE the MAC can be, and is: no station netif, no
+// DHCP client, no lwIP, no association, and WIFI_STORAGE_RAM so the driver never writes
+// its config to NVS. The Arduino WiFi class brings all of that up; going straight to the
+// IDF calls avoids it. This runs once per cycle now that the node deep sleeps, so what it
+// costs is paid every ten seconds rather than once at boot.
 void startRadio(bool verbose) {
-  WiFi.mode(WIFI_STA);
-  // ESP-NOW only: never associate. An association would drag the radio onto the access
-  // point's channel, which is the one thing that must not change here.
-  WiFi.disconnect();
-  WiFi.setSleep(false);
-  WiFi.setTxPower(TX_POWER_LADDER[txPowerStep]);
+  // Both are idempotent and needed before esp_wifi_start(), which posts driver events.
+  esp_netif_init();
+  esp_event_loop_create_default();
+
+  wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+  esp_err_t started = esp_wifi_init(&config);
+  if (started == ESP_OK) {
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);   // no NVS writes, no flash wear, no delay
+    esp_wifi_set_mode(WIFI_MODE_STA);         // STA mode only for the MAC; never associates
+    started = esp_wifi_start();
+  }
+  if (started != ESP_OK) {
+    Serial.printf("wifi start failed: %s\n", esp_err_to_name(started));
+    return;
+  }
+  esp_wifi_set_ps(WIFI_PS_NONE);              // no modem sleep; the radio is up only briefly
+  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  // Quarter-dBm units, so the ladder's dBm values are multiplied by four.
+  esp_wifi_set_max_tx_power((int8_t) (TX_POWER_DBM_QUARTERS[txPowerStep]));
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("esp_now_init failed -- nothing will be sent");
@@ -294,21 +357,19 @@ void startRadio(bool verbose) {
   peer.encrypt = false;
   esp_err_t peerAdded = esp_now_add_peer(&peer);
   if (verbose) {
-    Serial.printf("peer %02x:%02x:%02x:%02x:%02x:%02x: %s\n",
-                  gatewayMac[0], gatewayMac[1], gatewayMac[2],
-                  gatewayMac[3], gatewayMac[4], gatewayMac[5], esp_err_to_name(peerAdded));
-    uint8_t primary = 0;
-    wifi_second_chan_t second;
-    esp_wifi_get_channel(&primary, &second);
-    Serial.printf("radio on channel %u, my MAC %s, tx step %u\n", primary,
-                  WiFi.macAddress().c_str(), txPowerStep);
+    uint8_t mac[6];
+    esp_wifi_get_mac(WIFI_IF_STA, mac);
+    Serial.printf("radio up on channel %u, my MAC %02x:%02x:%02x:%02x:%02x:%02x, peer %s\n",
+                  ESPNOW_CHANNEL, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                  esp_err_to_name(peerAdded));
     Serial.flush();
   }
 }
 
 void stopRadio() {
   esp_now_deinit();
-  WiFi.mode(WIFI_OFF);
+  esp_wifi_stop();
+  esp_wifi_deinit();   // deep sleep tears it down anyway; explicit for the tethered path
 }
 
 void waitForButtonRelease() {
@@ -331,8 +392,31 @@ void waitForButtonRelease() {
 // isPlugged() and not isConnected(): the first is bus power, the second is a host having
 // opened the port. Plugging in to flash without a terminal running must count as tethered,
 // or the node sleeps and takes the port away again.
+// Deep sleep takes USB down with it and a sleeping node cannot be flashed, so a genuine
+// power-on or reset -- not a deep-sleep wake -- pauses briefly to see whether a host turns
+// up. If one does, the node stays awake between cycles for that whole session, which keeps
+// the port alive for flashing and the console readable. On battery nothing is plugged, the
+// pause ends after USB_DETECT_MS, and every cycle after that is a real deep sleep.
 bool tethered() {
   return consoleEnabled;
+}
+
+void detectHost() {
+  unsigned long until = millis() + USB_DETECT_MS;
+  while (millis() < until) {
+    if (Serial.isPlugged()) {
+      consoleEnabled = true;
+      Serial.begin(SERIAL_BAUD);
+      delay(USB_SETTLE_MS);
+      Serial.printf("\n=== DS18B20 ESP-NOW sensor ===\n");
+      Serial.printf("power-on #%lu, reset reason %d, tx step %u, USB present: staying awake "
+                    "between cycles\n", (unsigned long) bootCount, lastRealResetReason,
+                    txPowerStep);
+      Serial.flush();
+      return;
+    }
+    delay(20);
+  }
 }
 
 // Brings the console up the first time a host is seen, and announces itself then rather
@@ -414,6 +498,9 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
   }
 
   unsigned long enteredAt = millis();
+  if (awakeSince != 0) {
+    lastAwakeMs = enteredAt - awakeSince;
+  }
   lastSleepResult = (int) esp_light_sleep_start();
   lastSleepMs = millis() - enteredAt;
 
@@ -426,6 +513,7 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
     Serial.begin(SERIAL_BAUD);
   }
 
+  awakeSince = millis();
   if (cause == ESP_SLEEP_WAKEUP_GPIO) {
     lastWakeReason = "button";
     waitForButtonRelease();   // still held at this instant
@@ -441,6 +529,11 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
 // percent out and non-linear at the ends. Read while the radio is down, which is the
 // quietest the node ever is.
 void sampleBattery() {
+  // Complete the divider only for the measurement.
+  pinMode(BATTERY_DIVIDER_GND_PIN, OUTPUT);
+  digitalWrite(BATTERY_DIVIDER_GND_PIN, LOW);
+  delayMicroseconds(200);          // let the 100nF at the tap settle through 50k
+
   uint32_t total = 0;
   for (uint8_t sample = 0; sample < BATTERY_SAMPLES; sample++) {
     total += analogReadMilliVolts(BATTERY_ADC_PIN);
@@ -448,6 +541,8 @@ void sampleBattery() {
   uint32_t atCell = (uint32_t) ((total / BATTERY_SAMPLES) * BATTERY_DIVIDER_RATIO);
   batteryPresent = atCell >= BATTERY_ABSENT_BELOW_MV;
   batteryMilliVolts = batteryPresent ? (uint16_t) atCell : 0;
+
+  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);   // open the divider again
 }
 
 float medianOf(float * values, uint8_t count) {
@@ -534,7 +629,7 @@ void buildFrame() {
   // Ahead of the sensor list so they are never the fields an overflow drops: 9 is a
   // brownout, and a boot count that keeps climbing is a node resetting in a loop.
   written += snprintf(framePayload + written, FRAME_BYTES - written,
-                      "\"b\":%lu,\"r\":%d,", (unsigned long) bootCount, (int) resetReason);
+                      "\"b\":%lu,\"r\":%d,", (unsigned long) bootCount, lastRealResetReason);
   written += snprintf(framePayload + written, FRAME_BYTES - written, "\"s\":[");
 
   bool first = true;
@@ -582,6 +677,7 @@ void buildFrame() {
 // is the same frame.
 bool transmitFrame() {
   uint8_t attemptsLeft = MAX_RETRANSMISSIONS;
+  uint32_t backoffMs = RETRY_BACKOFF_FIRST_MS;
   for (;;) {
     ackArrived = false;
     esp_now_send(gatewayMac, (const uint8_t *) framePayload, frameLength);
@@ -603,6 +699,12 @@ bool transmitFrame() {
     }
     attemptsLeft--;
     retransmissions++;
+
+    // Wait before trying again, doubling each time. delay() yields, so the WiFi task keeps
+    // running and the watchdog stays fed through even the longest of these.
+    delay(backoffMs);
+    backoffMs = (backoffMs * 2 > RETRY_BACKOFF_MAX_MS) ? RETRY_BACKOFF_MAX_MS
+                                                       : backoffMs * 2;
   }
 }
 
@@ -616,14 +718,14 @@ void report() {
              batteryMilliVolts < BATTERY_LOW_MV ? " LOW" : "");
   }
   Serial.printf("seq=%lu delivered=%lu failed=%lu invalid=%lu empty=%lu boot=%lu "
-                "tx=step%u retx=%lu (%.2f retx/frame) wake=%s(%lums,rc=%d) batt=%s "
-                "uptime=%lus\n",
+                "tx=step%u retx=%lu (%.2f retx/frame) wake=%s(%lums,rc=%d) awake=%lums "
+                "batt=%s uptime=%lus\n",
                 (unsigned long) sequence, (unsigned long) delivered,
                 (unsigned long) failedFrames, (unsigned long) invalidReadings,
                 (unsigned long) emptyFrames, (unsigned long) bootCount, txPowerStep,
                 (unsigned long) retransmissions,
                 resolved ? (double) retransmissions / resolved : 0.0,
-                lastWakeReason, lastSleepMs, lastSleepResult, batteryText,
+                lastWakeReason, lastSleepMs, lastSleepResult, lastAwakeMs, batteryText,
                 millis() / 1000);
   for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
     SensorSlot & slot = slots[index];
@@ -643,11 +745,18 @@ void setup() {
   // Read before anything touches the radio: if the last reset was the supply giving way,
   // this boot transmits at a lower power than the one that failed.
   resetReason = esp_reset_reason();
-  if ((resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_PWR_GLITCH)
-      && txPowerStep + 1 < TX_POWER_STEPS) {
-    txPowerStep++;
+  bool wokeFromDeepSleep = (resetReason == ESP_RST_DEEPSLEEP);
+  if (!wokeFromDeepSleep) {
+    // A genuine power-on or reset. Everything in RTC memory may or may not have survived,
+    // and this is the only moment the real reset reason is visible -- after a deep sleep
+    // esp_reset_reason() always says DEEPSLEEP and would hide a brownout.
+    lastRealResetReason = (int) resetReason;
+    bootCount++;
+    if ((resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_PWR_GLITCH)
+        && txPowerStep + 1 < TX_POWER_STEPS) {
+      txPowerStep++;
+    }
   }
-  bootCount++;
 
   // The console is NOT decided here. Checking isPlugged() at boot races USB enumeration:
   // the host has usually not finished when setup() runs, so the check said "standalone",
@@ -656,9 +765,36 @@ void setup() {
   // a cycle of a cable going in -- and a battery node never pays a settling delay for a
   // host that is not there.
 
+  // Only a real boot looks for a host: a deep-sleep wake must go straight back to work, and
+  // USB is not enumerated at that point anyway.
+  if (!wokeFromDeepSleep) {
+    detectHost();
+  }
+
   sensors.begin();
   sensors.setWaitForConversion(false);   // conversions are slept through, never waited on
   bindSensors();
+}
+
+// Ends the cycle. Deep sleep does not return: the chip restarts and setup() runs again,
+// which is why sequence, txPowerStep and the boot counters live in RTC memory. ~5 uA here
+// against ~130 uA for light sleep, and with the divider switched to GPIO4 the board should
+// settle near the LDO's own quiescent draw.
+//
+// Tethered, it waits awake instead -- deep sleep would drop USB every cycle and there would
+// be no way to flash the board or read the console.
+void sleepUntilNextCycle() {
+  if (tethered()) {
+    report();
+    delay(CYCLE_SECONDS * 1000UL);
+    return;
+  }
+  // Nothing sinks or sources through the sleep: the 1-Wire bus has a 4.7k pull-up, so a pin
+  // left driving LOW would waste 700 uA -- far more than everything else here put together.
+  pinMode(ONE_WIRE_PIN, INPUT);
+  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);   // opens the divider, 21 uA
+  esp_sleep_enable_timer_wakeup((uint64_t) CYCLE_SECONDS * MICROSECONDS_PER_SECOND);
+  esp_deep_sleep_start();                    // no return
 }
 
 void loop() {
@@ -671,6 +807,8 @@ void loop() {
   // 1. Tell every sensor to convert, then sleep through it. One broadcast converts the
   //    whole bus at once, so six sensors cost the same 750 ms as one.
   sensors.requestTemperatures();
+  // Light sleep, not deep: 810 ms at ~130 uA is 0.1 mA*s, and deep sleeping it would mean
+  // carrying "a conversion is in flight" across a program restart for no measurable gain.
   lightSleep((uint64_t) (CONVERSION_MS + CONVERSION_MARGIN_MS) * 1000ULL, false);
 
   // 2. Read them. The radio is still down, which is the quietest moment for the ADC too.
@@ -695,6 +833,7 @@ void loop() {
   }
   report();
 
-  // 4. Sleep the interval. A button press wakes the next cycle early.
-  lightSleep((uint64_t) CYCLE_SECONDS * MICROSECONDS_PER_SECOND, true);
+  // 4. End the cycle. Standalone this is a deep sleep and does not return -- the chip
+  //    restarts into setup() for the next one.
+  sleepUntilNextCycle();
 }
