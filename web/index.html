@@ -113,11 +113,11 @@ const ESPNOW = "/espnow";
 // The dummy sensor's MAC. Left empty would work too -- the page falls back to whichever
 // source is transmitting -- but naming it keeps the reading honest if another node appears.
 const SENSOR = "90:da:72:87:58:80";
-// One frame a minute, so the window has to be long enough to hold a useful sample: half an
-// hour is about thirty frames. Shorter and a single lost frame dominates the ratio -- over
-// five minutes it would read as 20% loss. The service keeps an hour, which is the ceiling.
-const WINDOW_SECONDS = 1800;
-const CYCLE_SECONDS = 60;
+// One frame per ~10 s, so five minutes is about thirty frames: enough for the ratio to
+// mean something, still recent enough to reflect the link as it is. A 30 s window would
+// hold three samples and let a single lost frame read as 33% loss.
+const WINDOW_SECONDS = 300;
+const CYCLE_SECONDS = 10;
 // Past this the node has missed at least one cycle, so say so rather than showing an age
 // that quietly grows.
 const STALE_CYCLES = 2.5;
@@ -228,10 +228,21 @@ async function tick() {
     const state = mac ? sources[mac] : null;
     const packet = mac ? latest[mac] : null;
 
+    // A second round trip, because the window has to start from this source's last id and
+    // that only arrives with /sources. Asking for a fixed span from 0 would drag the whole
+    // hour back every second.
+    let averages = {};
+    if (state && typeof state.last_id === "number") {
+      const from = Math.max(0, state.last_id - AVERAGE_SAMPLES * 3);
+      const recent = await (await fetch(
+        `${ESPNOW}/packets?since=${from}&src=${mac}&limit=${AVERAGE_SAMPLES * 3}`)).json();
+      averages = averagesFrom(recent.packets || []);
+    }
+
     renderLink(state ? state.link : null, state);
     renderLastPacket(state);
     renderGateways(gateways);
-    renderSensors(packet, mac);
+    renderSensors(packet, mac, averages);
     renderBattery(packet);
 
     if (!state) {
@@ -259,6 +270,47 @@ function sensorsIn(reading) {
   if (Array.isArray(reading.s)) return reading.s;
   if (typeof reading.t === "number") return [Object.assign({id: "\u2013"}, reading)];
   return [];
+}
+
+// Friendly names, keyed by the short id the node sends (the ROM's last three bytes).
+// Mapped here rather than in the firmware: renaming a probe costs a page reload instead of
+// a reflash, the frame stays as small as it can be, and the id still travels with the data
+// so a reading is always traceable to a specific sensor. An id that is not listed simply
+// shows as itself.
+// How many recent frames the per-sensor average covers. Five at a ten second cycle is
+// about the last minute: long enough to settle the 0.06 C quantisation and the odd noisy
+// conversion, short enough to still follow a real change. Averaged from the service's
+// buffer rather than accumulated in the browser, so a reload shows a full average at once
+// instead of filling up over a minute.
+const AVERAGE_SAMPLES = 5;
+
+const SENSOR_NAMES = {
+  "1A539D": "outside",
+  "C77FCF": "inside",
+};
+
+// {id: {mean, count}} over the last AVERAGE_SAMPLES readings each sensor appears in.
+// Sensors are averaged independently: a frame missing one of them must not shift the
+// other's mean, and a reading rejected by the quality rules never reaches the frame.
+function averagesFrom(packets) {
+  const series = {};
+  for (const packet of packets) {
+    for (const sensor of sensorsIn(packet.json || {})) {
+      if (typeof sensor.t !== "number") continue;
+      (series[sensor.id] = series[sensor.id] || []).push(sensor.t);
+    }
+  }
+  const averages = {};
+  for (const [id, values] of Object.entries(series)) {
+    const recent = values.slice(-AVERAGE_SAMPLES);
+    const total = recent.reduce((sum, value) => sum + value, 0);
+    averages[id] = {mean: total / recent.length, count: recent.length};
+  }
+  return averages;
+}
+
+function nameOf(id) {
+  return SENSOR_NAMES[id] || id;
 }
 
 function statusOf(sensor) {
@@ -305,7 +357,7 @@ function renderBattery(packet) {
 // One card per sensor, each standing on its own. Deliberately no average across them:
 // nothing says two sensors on this bus are in the same medium, and a mean of a probe in a
 // boiler and one on a shelf is a number describing nothing.
-function renderSensors(packet, mac) {
+function renderSensors(packet, mac, averages) {
   const grid = el("sensorCards");
   const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
 
@@ -318,22 +370,40 @@ function renderSensors(packet, mac) {
 
   grid.innerHTML = sensors.map(sensor => {
     if (typeof sensor.t !== "number") {
-      return `<div class="card"><div class="label mac">${sensor.id}</div>`
+      return `<div class="card"><div class="label">${nameOf(sensor.id)} `
+           + `<span class="mac muted">${sensor.id}</span></div>`
            + '<div class="value qunknown">&mdash;</div>'
            + '<div class="note alert">no reading</div></div>';
     }
     const [label, isAlert] = statusOf(sensor);
+    const average = (averages || {})[sensor.id];
+
+    // The average is the headline. A single DS18B20 conversion carries 0.0625 C of
+    // quantisation and the occasional noisy read, so the mean of the last few is the
+    // better answer to "what is the temperature" -- the instantaneous value is shown
+    // underneath, for watching it move and for telling a real change from noise.
+    // Falls back to the latest reading when there is no history yet to average.
+    const primary = average ? average.mean : sensor.t;
+    const primaryNote = average ? `average of ${average.count}` : "latest reading";
+
     // Two decimals: the correction cannot outrun the sensor's resolution, and the
     // calibration document says not to present corrected values with more than that.
-    let detail = label;
+    const parts = [];
+    if (average) {
+      parts.push(`now ${sensor.t.toFixed(2)} \u00b0C`);
+    }
     if (typeof sensor.raw === "number") {
       const delta = sensor.t - sensor.raw;
-      detail = `raw ${sensor.raw.toFixed(2)} (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`
-             + (isAlert ? " \u00b7 " + label : "");
+      parts.push(`raw ${sensor.raw.toFixed(2)} (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`);
     }
-    return `<div class="card"><div class="label mac">${sensor.id}</div>`
-         + `<div class="value">${sensor.t.toFixed(2)} \u00b0C</div>`
-         + `<div class="note${isAlert ? " alert" : ""}">${detail}</div></div>`;
+    if (isAlert) {
+      parts.push(label);
+    }
+    return `<div class="card"><div class="label">${nameOf(sensor.id)} `
+         + `<span class="mac muted">${sensor.id}</span></div>`
+         + `<div class="value">${primary.toFixed(2)} \u00b0C</div>`
+         + `<div class="note">${primaryNote}</div>`
+         + `<div class="note${isAlert ? " alert" : ""}">${parts.join(" \u00b7 ")}</div></div>`;
   }).join("");
 }
 
