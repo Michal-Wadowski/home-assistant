@@ -146,13 +146,22 @@ static const uint32_t ACK_POLL_MS = 2;
 // makes it worse rather than better. Backing off gives whatever is in the way time to
 // clear, and costs nothing when the first attempt succeeds, which is the usual case.
 //
-// With MAX_RETRANSMISSIONS at 10 the delays run 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, then
-// 10, 10, 10 -- about 42 s of backoff in the worst case, plus up to 500 ms per attempt
-// waiting for the callback. A frame that has to use all of it therefore stretches its
-// cycle to roughly a minute; the next cycle simply starts late. Lower MAX_RETRANSMISSIONS
-// to bound that if a late frame is worse than a lost one.
+// The ladder is bounded by RETRY_AIRTIME_BUDGET_MS below, not by MAX_RETRANSMISSIONS,
+// which is now only a backstop.
 static const uint32_t RETRY_BACKOFF_FIRST_MS = 100;
 static const uint32_t RETRY_BACKOFF_MAX_MS = 10000;
+// The radio may stay up this long for one frame, retries included -- one duty cycle, no
+// more. The radio is by far the largest current draw this node makes, and it is powered
+// for the whole retry sequence including every backoff wait. Left unbounded the ladder ran
+// 42 s of backoff plus eleven ACK windows, so a dead link held the radio up 83% of the
+// time instead of 5%: the board ran warm and the cell drained, which is how a lost link
+// announced itself physically.
+//
+// A budget of one cycle is the natural bound. A reading that cannot be delivered within
+// the interval has been overtaken by a fresher one, so spending longer buys a staler
+// answer at a worse price. Whatever is wrong with the link will not be fixed by this node
+// transmitting harder -- outages here last minutes and clear on their own.
+static const uint32_t RETRY_AIRTIME_BUDGET_MS = CYCLE_SECONDS * 1000UL;
 // The ESP-NOW payload limit, which caps how many sensors fit in a frame: roughly six with
 // id, corrected and raw each. Anything that does not fit is counted, never dropped quietly.
 static const size_t FRAME_BYTES = 250;
@@ -678,6 +687,7 @@ void buildFrame() {
 bool transmitFrame() {
   uint8_t attemptsLeft = MAX_RETRANSMISSIONS;
   uint32_t backoffMs = RETRY_BACKOFF_FIRST_MS;
+  const unsigned long startedAt = millis();
   for (;;) {
     ackArrived = false;
     esp_now_send(gatewayMac, (const uint8_t *) framePayload, frameLength);
@@ -695,6 +705,12 @@ bool transmitFrame() {
       return true;
     }
     if (attemptsLeft == 0) {
+      return false;
+    }
+    // Stop unless the next attempt fits entirely inside the budget -- backoff and the ACK
+    // window it would need. Checked before waiting rather than after, so the radio is
+    // never held up for a retry there was no time left to make.
+    if (millis() - startedAt + backoffMs + ACK_TIMEOUT_MS > RETRY_AIRTIME_BUDGET_MS) {
       return false;
     }
     attemptsLeft--;
