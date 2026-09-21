@@ -8,11 +8,13 @@
   :root {
     --bg: #ffffff; --fg: #1a1a1a; --muted: #6b7280; --line: #e5e7eb;
     --good: #15803d; --warn: #b45309; --bad: #b91c1c; --panel: #f6f7f9;
+    --series-0: #2563eb; --series-1: #c2410c; --series-b: #7c3aed;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #14161a; --fg: #e8eaed; --muted: #9aa0a6; --line: #2c3036;
       --good: #7bc47f; --warn: #e0a458; --bad: #f08080; --panel: #1c1f24;
+      --series-0: #60a5fa; --series-1: #fb923c; --series-b: #c4b5fd;
     }
   }
   * { box-sizing: border-box; }
@@ -45,6 +47,31 @@
   .banner.warn { background: var(--warn); color: #fff; }
   .muted { color: var(--muted); }
   footer { margin-top: 20px; color: var(--muted); font-size: 12px; }
+  /* Charts. The series colours are deliberately not red/green: those already mean
+     "bad"/"good" on the status cards above, and a cold outside reading is not a fault. */
+  .chart { width: 100%; height: auto; display: block; touch-action: none; }
+  .chart .grid-line { stroke: var(--line); stroke-width: 1; }
+  .chart .axis-text { fill: var(--muted); font-size: 11px;
+                      font-family: ui-sans-serif, system-ui, sans-serif; }
+  .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
+                  stroke-linecap: round; }
+  .chart .band { stroke: none; opacity: .18; }
+  .chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+  .chart .marker { stroke: var(--panel); stroke-width: 2; }
+  .series-0 { stroke: var(--series-0); fill: var(--series-0); }
+  .series-1 { stroke: var(--series-1); fill: var(--series-1); }
+  .series-b { stroke: var(--series-b); fill: var(--series-b); }
+  .ranges { display: flex; gap: 6px; margin: 0 0 10px; }
+  .ranges button { font: inherit; color: var(--fg); background: var(--panel);
+                   border: 1px solid var(--line); border-radius: 7px; padding: 4px 12px;
+                   cursor: pointer; }
+  .ranges button.on { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 2px;
+            font-variant-numeric: tabular-nums; }
+  .legend span.swatch { display: inline-block; width: 11px; height: 11px;
+                        border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .readout { color: var(--muted); font-size: 12px; min-height: 18px;
+             font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -95,6 +122,20 @@ the same thing.</div>
   <div class="card"><div class="label">sensors</div>
   <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
 </div>
+
+<h2>History</h2>
+<div class="sub" style="margin-bottom:8px">Recorded here, not on the bus &mdash; this
+service follows the packet stream on its own cursor and keeps a day of readings, so the
+curve survives the bus&rsquo;s one-hour window and its own restarts. Shaded bands are the
+minimum and maximum within each bucket, so smoothing never hides a spike.</div>
+<div class="ranges" id="ranges"></div>
+<div class="legend" id="legend"></div>
+<svg class="chart" id="tempChart" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMid meet"
+     role="img" aria-label="Temperature history"></svg>
+<div class="legend" id="batteryLegend"></div>
+<svg class="chart" id="batteryChart" viewBox="0 0 1000 160" preserveAspectRatio="xMidYMid meet"
+     role="img" aria-label="Battery history"></svg>
+<div class="readout" id="readout">&nbsp;</div>
 
 <h2>Gateway</h2>
 <div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
@@ -406,6 +447,303 @@ function renderSensors(packet, mac, averages) {
          + `<div class="note${isAlert ? " alert" : ""}">${parts.join(" \u00b7 ")}</div></div>`;
   }).join("");
 }
+
+// ---------------------------------------------------------------------------------
+// History charts
+//
+// The series come from this service's own recorder, already bucketed: a day at the
+// node's 10 s cycle is 8640 readings and the chart has room for a few hundred points,
+// so the server sends mean/min/max per bucket rather than a megabyte of raw readings.
+// Every bucket carries its min and max, which is what keeps the smoothing honest -- a
+// day view that quietly flattened a spike would be worse than no chart at all.
+
+// Absolute, and it works both through the nginx route and on the host port directly:
+// the route strips the prefix, and the service strips it too if it survives.
+const HISTORY = "/home-assistant/history";
+const RANGES = [{ label: "1 h", hours: 1 }, { label: "6 h", hours: 6 },
+                { label: "24 h", hours: 24 }];
+const DEFAULT_RANGE_HOURS = 24;
+// The node reports every 10 s, so redrawing a day faster than that shows nothing new.
+const HISTORY_REFRESH_MS = 15000;
+// A run of buckets is broken when the spacing exceeds this many bucket widths. Below
+// it, one late frame would shatter the line into fragments; above it, a real outage
+// would be drawn straight across as though the temperature had been measured.
+const GAP_BUCKETS = 2.5;
+
+const CHART_WIDTH = 1000;
+const TEMP_HEIGHT = 300;
+const BATTERY_HEIGHT = 160;
+const PAD_LEFT = 52, PAD_RIGHT = 14, PAD_TOP = 14, PAD_BOTTOM = 28;
+const Y_TICK_TARGET = 4;
+const X_TICK_TARGET = 5;
+// A flat trace still needs a scale with height, or it would sit on an axis of zero span.
+const MIN_TEMP_SPAN_C = 0.5;
+const MIN_BATTERY_SPAN_V = 0.05;
+const AXIS_PADDING_FRACTION = 0.08;
+const TEMP_DECIMALS = 2;
+const VOLT_DECIMALS = 3;
+const MINUTE = 60, HOUR = 3600;
+const X_TICK_STEPS = [MINUTE, 5 * MINUTE, 10 * MINUTE, 15 * MINUTE, 30 * MINUTE,
+                      HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, 24 * HOUR];
+const NICE_STEPS = [1, 2, 2.5, 5, 10];
+const MARKER_RADIUS = 3.5;
+
+let rangeHours = DEFAULT_RANGE_HOURS;
+let history = null;
+let seriesOrder = [];
+
+const svgEscape = (value) => String(value).replace(/[&<>"]/g,
+  (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[character]));
+
+function niceStep(span, target) {
+  const rough = span / Math.max(1, target);
+  const magnitude = Math.pow(10, Math.floor(Math.log10(rough)));
+  const step = NICE_STEPS.find((candidate) => candidate * magnitude >= rough);
+  return (step || NICE_STEPS[NICE_STEPS.length - 1]) * magnitude;
+}
+
+function extentOf(traces, minimumSpan) {
+  let low = Infinity, high = -Infinity;
+  traces.forEach((trace) => trace.points.forEach((point) => {
+    low = Math.min(low, point.min);
+    high = Math.max(high, point.max);
+  }));
+  if (!isFinite(low)) return null;
+  const padding = Math.max((high - low) * AXIS_PADDING_FRACTION, minimumSpan / 2);
+  return { low: low - padding, high: high + padding };
+}
+
+// A contiguous stretch of buckets, split wherever the data actually stops.
+function runsOf(points, bucketSeconds) {
+  const runs = [];
+  let run = [];
+  points.forEach((point, index) => {
+    if (index > 0 && point.ts - points[index - 1].ts > bucketSeconds * GAP_BUCKETS) {
+      runs.push(run);
+      run = [];
+    }
+    run.push(point);
+  });
+  if (run.length) runs.push(run);
+  return runs;
+}
+
+function tracePath(points, bucketSeconds, xOf, yOf) {
+  return runsOf(points, bucketSeconds).map((run) => "M" + run
+    .map((point) => `${xOf(point.ts).toFixed(1)} ${yOf(point.mean).toFixed(1)}`)
+    .join(" L")).join(" ");
+}
+
+function bandPath(points, bucketSeconds, xOf, yOf) {
+  return runsOf(points, bucketSeconds)
+    .filter((run) => run.some((point) => point.max > point.min))
+    .map((run) => {
+      const top = run.map((point) => `${xOf(point.ts).toFixed(1)} ${yOf(point.max).toFixed(1)}`);
+      const bottom = run.slice().reverse()
+        .map((point) => `${xOf(point.ts).toFixed(1)} ${yOf(point.min).toFixed(1)}`);
+      return "M" + top.join(" L") + " L" + bottom.join(" L") + " Z";
+    }).join(" ");
+}
+
+function drawChart(svgId, traces, height, extent, formatValue) {
+  const svg = el(svgId);
+  if (!history) return;
+  const plotHeight = height - PAD_TOP - PAD_BOTTOM;
+  const plotWidth = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
+  const span = Math.max(1, history.to - history.from);
+  const xOf = (ts) => PAD_LEFT + ((ts - history.from) / span) * plotWidth;
+
+  if (!extent) {
+    svg.innerHTML = `<text class="axis-text" x="${CHART_WIDTH / 2}" y="${height / 2}" `
+                  + `text-anchor="middle">no readings in this range yet</text>`;
+    return;
+  }
+  const yOf = (value) => PAD_TOP
+    + (1 - (value - extent.low) / (extent.high - extent.low)) * plotHeight;
+
+  const pieces = [];
+  const yStep = niceStep(extent.high - extent.low, Y_TICK_TARGET);
+  for (let value = Math.ceil(extent.low / yStep) * yStep; value <= extent.high;
+       value += yStep) {
+    const y = yOf(value).toFixed(1);
+    pieces.push(`<line class="grid-line" x1="${PAD_LEFT}" y1="${y}" `
+              + `x2="${CHART_WIDTH - PAD_RIGHT}" y2="${y}"/>`);
+    pieces.push(`<text class="axis-text" x="${PAD_LEFT - 7}" y="${y}" `
+              + `text-anchor="end" dominant-baseline="middle">${formatValue(value)}</text>`);
+  }
+
+  const xStep = X_TICK_STEPS.find((step) => span / step <= X_TICK_TARGET)
+             || X_TICK_STEPS[X_TICK_STEPS.length - 1];
+  // Ticks land on wall-clock multiples in local time, so a 6 h view reads 18:00, 20:00
+  // rather than an arbitrary offset from whenever the page happened to load.
+  const offset = new Date().getTimezoneOffset() * MINUTE;
+  for (let ts = Math.ceil((history.from - offset) / xStep) * xStep + offset;
+       ts <= history.to; ts += xStep) {
+    const x = xOf(ts).toFixed(1);
+    pieces.push(`<line class="grid-line" x1="${x}" y1="${PAD_TOP}" x2="${x}" `
+              + `y2="${PAD_TOP + plotHeight}"/>`);
+    pieces.push(`<text class="axis-text" x="${x}" y="${height - PAD_BOTTOM + 15}" `
+              + `text-anchor="middle">${new Date(ts * 1000)
+                  .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</text>`);
+  }
+
+  traces.forEach((trace) => {
+    const band = bandPath(trace.points, history.bucket_seconds, xOf, yOf);
+    if (band) pieces.push(`<path class="band ${trace.className}" d="${band}"/>`);
+  });
+  traces.forEach((trace) => {
+    const path = tracePath(trace.points, history.bucket_seconds, xOf, yOf);
+    if (path) pieces.push(`<path class="trace ${trace.className}" d="${path}"/>`);
+  });
+  pieces.push(`<g id="${svgId}Hover"></g>`);
+  svg.innerHTML = pieces.join("");
+  svg.dataset.height = String(height);
+}
+
+function tracesFor() {
+  if (!history) return [];
+  return seriesOrder.map((identifier, index) => ({
+    key: identifier,
+    name: nameOf(identifier),
+    className: `series-${index % 2}`,
+    points: history.sensors[identifier] || [],
+  })).filter((trace) => trace.points.length);
+}
+
+function batteryTrace() {
+  const points = (history && history.battery) || [];
+  return points.length
+    ? [{ key: "battery", name: "battery", className: "series-b", points }] : [];
+}
+
+function renderLegends(traces, battery) {
+  const entry = (trace) => {
+    const latest = trace.points[trace.points.length - 1];
+    const unit = trace.key === "battery" ? " V" : " °C";
+    const decimals = trace.key === "battery" ? VOLT_DECIMALS : TEMP_DECIMALS;
+    return `<span><span class="swatch ${trace.className}"></span>`
+         + `${svgEscape(trace.name)} <b>${latest.mean.toFixed(decimals)}${unit}</b></span>`;
+  };
+  el("legend").innerHTML = traces.length ? traces.map(entry).join("")
+    : '<span class="muted">no temperatures recorded yet</span>';
+  el("batteryLegend").innerHTML = battery.length ? battery.map(entry).join("") : "";
+}
+
+function renderRanges() {
+  el("ranges").innerHTML = RANGES.map((range) =>
+    `<button data-hours="${range.hours}" class="${range.hours === rangeHours ? "on" : ""}">`
+    + `${range.label}</button>`).join("");
+  el("ranges").querySelectorAll("button").forEach((button) => {
+    button.onclick = () => {
+      rangeHours = Number(button.dataset.hours);
+      renderRanges();
+      refreshHistory();
+    };
+  });
+}
+
+// Nearest bucket to the cursor, reported for every trace at once so the two charts read
+// as one picture rather than two things that happen to be stacked.
+function nearestAt(ts) {
+  const rows = [];
+  tracesFor().concat(batteryTrace()).forEach((trace) => {
+    let best = null;
+    trace.points.forEach((point) => {
+      if (!best || Math.abs(point.ts - ts) < Math.abs(best.ts - ts)) best = point;
+    });
+    if (best && Math.abs(best.ts - ts) <= history.bucket_seconds * GAP_BUCKETS) {
+      rows.push({ trace, point: best });
+    }
+  });
+  return rows;
+}
+
+function drawHover(ts, rows) {
+  [["tempChart", TEMP_HEIGHT, tracesFor()], ["batteryChart", BATTERY_HEIGHT, batteryTrace()]]
+    .forEach(([svgId, height, traces]) => {
+      const group = el(svgId).querySelector(`#${svgId}Hover`);
+      if (!group) return;
+      if (!rows.length) { group.innerHTML = ""; return; }
+      const span = Math.max(1, history.to - history.from);
+      const x = PAD_LEFT + ((ts - history.from) / span)
+              * (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
+      const extent = height === TEMP_HEIGHT
+        ? extentOf(tracesFor(), MIN_TEMP_SPAN_C) : extentOf(batteryTrace(), MIN_BATTERY_SPAN_V);
+      const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
+                   + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
+      if (extent) {
+        const plotHeight = height - PAD_TOP - PAD_BOTTOM;
+        rows.filter((row) => traces.some((trace) => trace.key === row.trace.key))
+          .forEach((row) => {
+            const y = PAD_TOP + (1 - (row.point.mean - extent.low)
+                    / (extent.high - extent.low)) * plotHeight;
+            parts.push(`<circle class="marker ${row.trace.className}" `
+                     + `cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${MARKER_RADIUS}"/>`);
+          });
+      }
+      group.innerHTML = parts.join("");
+    });
+}
+
+function attachHover() {
+  ["tempChart", "batteryChart"].forEach((svgId) => {
+    const svg = el(svgId);
+    svg.onpointermove = (event) => {
+      if (!history) return;
+      const point = svg.createSVGPoint();
+      point.x = event.clientX;
+      point.y = event.clientY;
+      // Through the inverse CTM, so it stays correct at any rendered width.
+      const local = point.matrixTransform(svg.getScreenCTM().inverse());
+      const fraction = (local.x - PAD_LEFT) / (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
+      const ts = history.from + Math.min(1, Math.max(0, fraction))
+               * (history.to - history.from);
+      const rows = nearestAt(ts);
+      drawHover(ts, rows);
+      el("readout").innerHTML = rows.length
+        ? `${new Date(ts * 1000).toLocaleString()} — ` + rows.map((row) => {
+            const unit = row.trace.key === "battery" ? " V" : " °C";
+            const decimals = row.trace.key === "battery" ? VOLT_DECIMALS : TEMP_DECIMALS;
+            const range = row.point.max > row.point.min
+              ? ` (${row.point.min.toFixed(decimals)}–${row.point.max.toFixed(decimals)})`
+              : "";
+            return `${svgEscape(row.trace.name)} <b>${row.point.mean.toFixed(decimals)}`
+                 + `${unit}</b>${range}`;
+          }).join(" · ")
+        : "&nbsp;";
+    };
+    svg.onpointerleave = () => {
+      drawHover(0, []);
+      el("readout").innerHTML = "&nbsp;";
+    };
+  });
+}
+
+async function refreshHistory() {
+  try {
+    const response = await fetch(`${HISTORY}?hours=${rangeHours}`);
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    history = await response.json();
+    // A stable order, so a sensor keeps its colour between refreshes and between ranges.
+    seriesOrder = Object.keys(history.sensors).sort();
+    const traces = tracesFor();
+    const battery = batteryTrace();
+    drawChart("tempChart", traces, TEMP_HEIGHT, extentOf(traces, MIN_TEMP_SPAN_C),
+              (value) => value.toFixed(1));
+    drawChart("batteryChart", battery, BATTERY_HEIGHT,
+              extentOf(battery, MIN_BATTERY_SPAN_V), (value) => value.toFixed(2));
+    renderLegends(traces, battery);
+  } catch (error) {
+    // Its own failure, reported in its own place: the banner belongs to the live cards
+    // and a chart that cannot load says nothing about whether the sensor is alive.
+    el("readout").textContent = "history unavailable: " + error.message;
+  }
+}
+
+renderRanges();
+attachHover();
+refreshHistory();
+setInterval(refreshHistory, HISTORY_REFRESH_MS);
 
 tick();
 setInterval(tick, REFRESH_MS);
