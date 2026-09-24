@@ -5,18 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Home Assistant</title>
 <style>
+  /* Dark only, by request, and deliberately not conditional on prefers-color-scheme --
+     the page looks the same whatever the viewing device is set to. Background is pure
+     black rather than a dark grey. */
   :root {
-    --bg: #ffffff; --fg: #1a1a1a; --muted: #6b7280; --line: #e5e7eb;
-    --good: #15803d; --warn: #b45309; --bad: #b91c1c; --panel: #f6f7f9;
-    --series-0: #2563eb; --series-1: #c2410c; --series-b: #7c3aed;
+    --bg: #000000; --fg: #e8eaed; --muted: #8b9096;
+    --good: #7bc47f; --warn: #e0a458; --bad: #f08080;
+    /* The two surface tokens are the only things pure black makes harder. A card face
+       barely above black (1.15:1) reads as a surface without becoming a grey box, and the
+       border at 1.7:1 is what actually draws the card edge -- the fill alone cannot. The
+       same border is the chart gridline, which wants to be exactly this quiet. */
+    --panel: #12151a; --line: #303539;
+    --series-0: #60a5fa; --series-1: #fb923c; --series-b: #c4b5fd;
+    /* Link panel: good is green, and the two loss modes are the warn/bad hues already used
+       by the status cards, so a glance at the chart and a glance at the cards agree. */
+    --series-ok: #7bc47f; --series-out: #f08080; --series-ack: #e0a458;
+    --series-att: #93c5fd;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #14161a; --fg: #e8eaed; --muted: #9aa0a6; --line: #2c3036;
-      --good: #7bc47f; --warn: #e0a458; --bad: #f08080; --panel: #1c1f24;
-      --series-0: #60a5fa; --series-1: #fb923c; --series-b: #c4b5fd;
-    }
-  }
+  html { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
          font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -53,14 +59,22 @@
   .chart .grid-line { stroke: var(--line); stroke-width: 1; }
   .chart .axis-text { fill: var(--muted); font-size: 11px;
                       font-family: ui-sans-serif, system-ui, sans-serif; }
+  /* On a two-scale panel each edge is tinted like its own curve, so which axis belongs to
+     which line needs no explaining. */
+  .chart .axis-battery { fill: var(--series-b); }
+  .chart .axis-quality { fill: var(--series-ok); }
   .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
   .chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
-  .chart .marker { stroke: var(--panel); stroke-width: 2; }
+  .chart .marker { stroke: var(--bg); stroke-width: 2; }
   .series-0 { stroke: var(--series-0); fill: var(--series-0); }
   .series-1 { stroke: var(--series-1); fill: var(--series-1); }
   .series-b { stroke: var(--series-b); fill: var(--series-b); }
+  .series-ok { stroke: var(--series-ok); fill: var(--series-ok); }
+  .series-out { stroke: var(--series-out); fill: var(--series-out); }
+  .series-ack { stroke: var(--series-ack); fill: var(--series-ack); }
+  .series-att { stroke: var(--series-att); fill: var(--series-att); }
   .ranges { display: flex; gap: 6px; margin: 0 0 10px; }
   .ranges button { font: inherit; color: var(--fg); background: var(--panel);
                    border: 1px solid var(--line); border-radius: 7px; padding: 4px 12px;
@@ -88,14 +102,14 @@ Refreshing every second.</div>
     <div class="note" id="quality">no data yet</div>
   </div>
   <div class="card">
-    <div class="label">delivered</div>
+    <div class="label">quality</div>
     <div class="value" id="ratio">&ndash;</div>
-    <div class="note" id="ratioNote">received / expected</div>
+    <div class="note" id="ratioNote">delivery &times; efficiency</div>
   </div>
   <div class="card">
-    <div class="label">lost</div>
+    <div class="label">attempts</div>
     <div class="value" id="lost">&ndash;</div>
-    <div class="note" id="lostNote">in the window</div>
+    <div class="note" id="lostNote">per reading</div>
   </div>
   <div class="card">
     <div class="label">last packet</div>
@@ -108,11 +122,6 @@ Refreshing every second.</div>
     <div class="note" id="batteryNote">not wired</div>
   </div>
 </div>
-
-<h2>Detail</h2>
-<table>
-  <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
-</table>
 
 <h2>Temperatures</h2>
 <div class="sub" style="margin-bottom:8px">One card per sensor on the bus, each corrected
@@ -133,9 +142,21 @@ minimum and maximum within each bucket, so smoothing never hides a spike.</div>
 <svg class="chart" id="tempChart" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMid meet"
      role="img" aria-label="Temperature history"></svg>
 <div class="legend" id="batteryLegend"></div>
-<svg class="chart" id="batteryChart" viewBox="0 0 1000 160" preserveAspectRatio="xMidYMid meet"
-     role="img" aria-label="Battery history"></svg>
+<svg class="chart" id="batteryChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
+     role="img" aria-label="Battery voltage and link quality history"></svg>
+
+<div class="sub" style="margin:2px 0 0">Battery is the left scale in volts, link quality
+the right scale in percent. Quality combines both ways the radio can fail: <b>delivery</b> (did the reading arrive at all &mdash; a hole in the sequence numbers
+means it never did) times <b>efficiency</b> (how many transmissions it took). 100% is every
+reading delivered on its first attempt. Everything delivered but sent five times each is
+20%, and so is one reading in five arriving first time &mdash; both cost the same and both
+mean the radio is struggling. Hover for the two components behind any point.</div>
 <div class="readout" id="readout">&nbsp;</div>
+
+<h2>Detail</h2>
+<table>
+  <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
+</table>
 
 <h2>Gateway</h2>
 <div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
@@ -151,9 +172,12 @@ this is the expected bottleneck, not the radio.</div>
 <script>
 // The bus lives on the same host, so a relative path needs no CORS and no configuration.
 const ESPNOW = "/espnow";
-// The dummy sensor's MAC. Left empty would work too -- the page falls back to whichever
-// source is transmitting -- but naming it keeps the reading honest if another node appears.
-const SENSOR = "90:da:72:87:58:80";
+// The sensor node's MAC. Left empty would work too -- the page falls back to whichever
+// source is transmitting -- but naming it keeps the reading honest if another node appears,
+// and the fallback only fires when there is exactly one source. Replaced the original
+// board (90:da:72:87:58:80) on 2026-09-21; that MAC stays in the bus and in the recorded
+// history until it ages out, which is why this has to be right rather than inferred.
+const SENSOR = "98:c3:77:8f:3a:08";
 // One frame per ~10 s, so five minutes is about thirty frames: enough for the ratio to
 // mean something, still recent enough to reflect the link as it is. A 30 s window would
 // hold three samples and let a single lost frame read as 33% loss.
@@ -196,38 +220,65 @@ function renderLastPacket(state) {
   note.className = late ? "note alert" : "note";
 }
 
+// Link quality from the attempt number each frame carries, served by this service rather
+// than by the bus. The bus can only count sequence gaps, and a retransmission that arrives
+// carries the same sequence number as the copy before it -- so duplicates made that metric
+// read BETTER the worse the link got. Attempt numbers separate the two failure modes:
+//
+//   sent once, acknowledged        the good case, and what the bars measure
+//   arrived but kept being resent  the data got through; the acknowledgement did not
+//   never arrived                  the transmission itself was lost on the way out
+//
+// The distinction matters because only the second one is invisible from the bus, and it is
+// the one that wastes airtime for nothing -- the gateway already had the reading.
 function renderLink(link, state) {
   const bars = el("bars");
   if (!link || link.bars === null || link.bars === undefined) {
     bars.textContent = "—";
     bars.className = "value bars qunknown";
-    el("quality").textContent = link ? link.reason : "no packets";
+    el("quality").textContent = link && link.readings === 0
+      ? "no readings with attempt data yet" : "no packets";
     el("ratio").textContent = "–";
     el("lost").textContent = "–";
+    // The notes too: left alone they keep the last real numbers and read as current.
+    el("ratioNote").textContent = "delivery \u00d7 efficiency";
+    el("lostNote").textContent = "per reading";
+    el("detail").innerHTML = '<tr><td class="muted">waiting for frames carrying an '
+      + 'attempt number</td></tr>';
     return;
   }
   bars.textContent = "●".repeat(link.bars) + "○".repeat(MAX_BARS - link.bars);
   bars.className = "value bars q" + link.bars;
   el("quality").textContent = link.quality;
 
-  el("ratio").textContent = (link.delivery_ratio * 100).toFixed(1) + "%";
-  el("ratioNote").textContent = link.received + " / " + link.expected + " packets";
-  el("lost").textContent = link.lost;
-  el("lostNote").textContent = "over " + link.window_seconds + " s"
-    + (link.resets ? ", " + link.resets + " reset" : "");
+  el("ratio").textContent = link.quality_percent.toFixed(0) + "%";
+  el("ratioNote").textContent = (link.delivery_rate * 100).toFixed(0) + "% delivered \u00d7 "
+    + (link.efficiency * 100).toFixed(0) + "% efficient";
+  el("lost").textContent = link.attempts_per_reading.toFixed(2);
+  el("lostNote").textContent = link.attempts + " sends for " + link.readings + " readings";
 
+  const percent = (value) => (value * 100).toFixed(1) + "%";
   const rows = [
-    ["delivery ratio", (link.delivery_ratio * 100).toFixed(2) + "%"],
-    ["frames in window", link.received + " over " + link.window_seconds + " s"],
-    ["received / expected", link.received + " / " + link.expected],
-    ["lost in window", link.lost],
-    ["largest single gap", link.largest_gap],
-    ["sequence resets", link.resets + (link.resets ? " (sensor rebooted?)" : "")],
-    ["last sequence number", link.last_seq],
-    ["window", link.window_seconds + " s"],
+    ["link quality", link.quality_percent.toFixed(1) + "% (" + link.quality + ")"],
+    ["  delivery", link.readings + " of " + link.expected + " readings arrived ("
+      + percent(link.delivery_rate) + ")"],
+    ["  efficiency", link.readings + " readings from " + link.attempts
+      + " transmissions (" + percent(link.efficiency) + ")"],
+    ["readings missed entirely", link.missed
+      + (link.missed ? " — no copy of these ever arrived" : "")],
+    ["readings in window", link.readings + " over " + link.window_seconds + " s"],
+    ["sent once, acknowledged", link.first_try + " (" + percent(link.first_try_rate) + ")"],
+    ["transmissions made", link.attempts],
+    ["copies that arrived here", link.arrived
+      + " (" + link.copies_per_reading.toFixed(2) + " per reading)"],
+    ["lost on the way out", link.outbound_lost
+      + " (" + percent(link.outbound_loss_rate) + " of sends)"],
+    ["arrived but not acknowledged", link.unacknowledged
+      + " (" + percent(link.ack_loss_rate) + " of arrivals)"],
     ["last packet", state ? state.age_seconds.toFixed(1) + " s ago" : "–"],
-    ["packets buffered (1 h cap)", state ? state.packets : "–"],
-    ["rssi", "not available — ESP8266 gateway cannot measure it"],
+    ["packets buffered by the bus (1 h cap)", state ? state.packets : "–"],
+    ["rssi", "not available — the ESP8266 gateway cannot measure it, which is why "
+             + "this is measured from attempt numbers instead"],
   ];
   el("detail").innerHTML = rows
     .map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("");
@@ -252,15 +303,19 @@ function renderGateways(gateways) {
 // in; whichever settled last won, so the value visibly flickered once a second.
 async function tick() {
   try {
-    const [sourcesResponse, latestResponse, gatewaysResponse] = await Promise.all([
-      fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
-      fetch(`${ESPNOW}/latest`),
-      fetch(`${ESPNOW}/gateways`),
-    ]);
+    const [sourcesResponse, latestResponse, gatewaysResponse, linkResponse] =
+      await Promise.all([
+        fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
+        fetch(`${ESPNOW}/latest`),
+        fetch(`${ESPNOW}/gateways`),
+        // Quality comes from this service, which dedupes retransmissions; the bus cannot.
+        fetch(`${LINK}?window=${WINDOW_SECONDS}`),
+      ]);
     if (!sourcesResponse.ok) throw new Error("espnow /sources HTTP " + sourcesResponse.status);
     const sources = (await sourcesResponse.json()).sources;
     const latest = (await latestResponse.json()).latest;
     const gateways = (await gatewaysResponse.json()).gateways;
+    const link = linkResponse.ok ? await linkResponse.json() : null;
 
     // Prefer the configured sensor; fall back to any single source that is transmitting,
     // so the page is still useful if the MAC differs from what was hardcoded.
@@ -280,7 +335,7 @@ async function tick() {
       averages = averagesFrom(recent.packets || []);
     }
 
-    renderLink(state ? state.link : null, state);
+    renderLink(link, state);
     renderLastPacket(state);
     renderGateways(gateways);
     renderSensors(packet, mac, averages);
@@ -291,9 +346,15 @@ async function tick() {
     } else if (state.age_seconds > STALE_AFTER_SECONDS) {
       setBanner(`No frame for ${state.age_seconds.toFixed(0)} s against a ${CYCLE_SECONDS} s cycle — `
                 + "the node is missing cycles, asleep, or the relay is held down.", "bad");
-    } else if (state.link && state.link.bars !== null && state.link.bars <= 1) {
-      setBanner("Heavy packet loss. Check the gateway's ring drops below before blaming "
-                + "the radio.", "warn");
+    } else if (link && link.bars !== null && link.bars <= 1) {
+      // Which half is failing decides where to look, so the banner says which it is rather
+      // than leaving "packet loss" to be interpreted.
+      setBanner(link.ack_loss_rate > link.outbound_loss_rate
+        ? `Readings are arriving but not being acknowledged (${(link.ack_loss_rate * 100)
+            .toFixed(0)}% of arrivals). The data is getting through — the node cannot hear `
+          + "the reply, so retransmissions are wasted airtime."
+        : `${(link.outbound_loss_rate * 100).toFixed(0)}% of transmissions never arrive. `
+          + "Check the gateway's ring drops below before blaming the radio.", "warn");
     } else {
       setBanner("", "");
     }
@@ -460,6 +521,7 @@ function renderSensors(packet, mac, averages) {
 // Absolute, and it works both through the nginx route and on the host port directly:
 // the route strips the prefix, and the service strips it too if it survives.
 const HISTORY = "/home-assistant/history";
+const LINK = "/home-assistant/link";
 const RANGES = [{ label: "1 h", hours: 1 }, { label: "6 h", hours: 6 },
                 { label: "24 h", hours: 24 }];
 const DEFAULT_RANGE_HOURS = 24;
@@ -472,8 +534,17 @@ const GAP_BUCKETS = 2.5;
 
 const CHART_WIDTH = 1000;
 const TEMP_HEIGHT = 300;
-const BATTERY_HEIGHT = 160;
-const PAD_LEFT = 52, PAD_RIGHT = 14, PAD_TOP = 14, PAD_BOTTOM = 28;
+// Taller than the old battery strip: it now carries two curves and two scales.
+const BATTERY_LINK_HEIGHT = 220;
+
+// The link panel is three rates sharing one axis, so it is pinned to 0-100% rather than
+// scaled to the data: an axis that rescaled would make a good hour and a terrible hour look
+// identical, which is the one thing this chart exists to distinguish.
+const LINK_EXTENT = { low: 0, high: 1 };
+const LINK_SERIES = [{ key: "quality", name: "link quality", className: "series-ok" }];
+// Both gutters the same width, so the panels' x axes line up even though only some of them
+// carry a right-hand scale. Misaligned panels cannot be read against each other.
+const PAD_LEFT = 52, PAD_RIGHT = 52, PAD_TOP = 14, PAD_BOTTOM = 28;
 const Y_TICK_TARGET = 4;
 const X_TICK_TARGET = 5;
 // A flat trace still needs a scale with height, or it would sit on an axis of zero span.
@@ -545,32 +616,51 @@ function bandPath(points, bucketSeconds, xOf, yOf) {
     }).join(" ");
 }
 
-function drawChart(svgId, traces, height, extent, formatValue) {
+// A panel holds one or two AXIS GROUPS. One group is the ordinary case: every trace shares
+// a scale. Two groups put different units side by side -- battery in volts against link
+// quality in percent -- each with its own scale and its own labelled edge, because
+// normalising them onto one axis would mean neither number could be read off the chart.
+//
+// Gridlines come from the left group only. Two sets of horizontal lines at different
+// spacings turn a chart into a moire pattern and neither scale ends up readable.
+function drawChart(svgId, panel) {
   const svg = el(svgId);
   if (!history) return;
+  const height = panel.height;
   const plotHeight = height - PAD_TOP - PAD_BOTTOM;
   const plotWidth = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
   const span = Math.max(1, history.to - history.from);
   const xOf = (ts) => PAD_LEFT + ((ts - history.from) / span) * plotWidth;
+  const groups = panel.groups.filter((group) => group.extent);
 
-  if (!extent) {
+  if (!groups.length) {
     svg.innerHTML = `<text class="axis-text" x="${CHART_WIDTH / 2}" y="${height / 2}" `
                   + `text-anchor="middle">no readings in this range yet</text>`;
     return;
   }
-  const yOf = (value) => PAD_TOP
-    + (1 - (value - extent.low) / (extent.high - extent.low)) * plotHeight;
+  const scaleOf = (group) => (value) => PAD_TOP
+    + (1 - (value - group.extent.low) / (group.extent.high - group.extent.low)) * plotHeight;
 
   const pieces = [];
-  const yStep = niceStep(extent.high - extent.low, Y_TICK_TARGET);
-  for (let value = Math.ceil(extent.low / yStep) * yStep; value <= extent.high;
-       value += yStep) {
-    const y = yOf(value).toFixed(1);
-    pieces.push(`<line class="grid-line" x1="${PAD_LEFT}" y1="${y}" `
-              + `x2="${CHART_WIDTH - PAD_RIGHT}" y2="${y}"/>`);
-    pieces.push(`<text class="axis-text" x="${PAD_LEFT - 7}" y="${y}" `
-              + `text-anchor="end" dominant-baseline="middle">${formatValue(value)}</text>`);
-  }
+  groups.forEach((group, index) => {
+    const yOf = scaleOf(group);
+    const yStep = niceStep(group.extent.high - group.extent.low, Y_TICK_TARGET);
+    const onRight = index > 0;
+    for (let value = Math.ceil(group.extent.low / yStep) * yStep;
+         value <= group.extent.high; value += yStep) {
+      const y = yOf(value).toFixed(1);
+      if (!onRight) {
+        pieces.push(`<line class="grid-line" x1="${PAD_LEFT}" y1="${y}" `
+                  + `x2="${CHART_WIDTH - PAD_RIGHT}" y2="${y}"/>`);
+      }
+      // The label is coloured with its own series, which is what tells a reader which
+      // edge belongs to which curve.
+      pieces.push(`<text class="axis-text ${groups.length > 1 ? "axis-" + group.key : ""}" `
+                + `x="${onRight ? CHART_WIDTH - PAD_RIGHT + 7 : PAD_LEFT - 7}" y="${y}" `
+                + `text-anchor="${onRight ? "start" : "end"}" `
+                + `dominant-baseline="middle">${formatValue(group.key, value)}</text>`);
+    }
+  });
 
   const xStep = X_TICK_STEPS.find((step) => span / step <= X_TICK_TARGET)
              || X_TICK_STEPS[X_TICK_STEPS.length - 1];
@@ -587,17 +677,31 @@ function drawChart(svgId, traces, height, extent, formatValue) {
                   .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</text>`);
   }
 
-  traces.forEach((trace) => {
-    const band = bandPath(trace.points, history.bucket_seconds, xOf, yOf);
+  // Bands behind every line, so one group's band cannot bury another group's curve.
+  groups.forEach((group) => group.traces.forEach((trace) => {
+    const band = bandPath(trace.points, history.bucket_seconds, xOf, scaleOf(group));
     if (band) pieces.push(`<path class="band ${trace.className}" d="${band}"/>`);
-  });
-  traces.forEach((trace) => {
-    const path = tracePath(trace.points, history.bucket_seconds, xOf, yOf);
+  }));
+  groups.forEach((group) => group.traces.forEach((trace) => {
+    const path = tracePath(trace.points, history.bucket_seconds, xOf, scaleOf(group));
     if (path) pieces.push(`<path class="trace ${trace.className}" d="${path}"/>`);
-  });
+  }));
+  if (panel.note) {
+    pieces.push(`<text class="axis-text" x="${CHART_WIDTH / 2}" `
+              + `y="${PAD_TOP + plotHeight / 2}" text-anchor="middle">${panel.note}</text>`);
+  }
   pieces.push(`<g id="${svgId}Hover"></g>`);
   svg.innerHTML = pieces.join("");
-  svg.dataset.height = String(height);
+}
+
+// Every trace on a panel, whichever axis it is scaled against.
+function tracesOf(panel) {
+  return panel.groups.flatMap((group) => group.traces);
+}
+
+// The axis group a trace belongs to, so a hover marker lands on the right scale.
+function groupFor(panel, key) {
+  return panel.groups.find((group) => group.traces.some((trace) => trace.key === key));
 }
 
 function tracesFor() {
@@ -616,17 +720,64 @@ function batteryTrace() {
     ? [{ key: "battery", name: "battery", className: "series-b", points }] : [];
 }
 
-function renderLegends(traces, battery) {
-  const entry = (trace) => {
-    const latest = trace.points[trace.points.length - 1];
-    const unit = trace.key === "battery" ? " V" : " °C";
-    const decimals = trace.key === "battery" ? VOLT_DECIMALS : TEMP_DECIMALS;
-    return `<span><span class="swatch ${trace.className}"></span>`
-         + `${svgEscape(trace.name)} <b>${latest.mean.toFixed(decimals)}${unit}</b></span>`;
-  };
-  el("legend").innerHTML = traces.length ? traces.map(entry).join("")
-    : '<span class="muted">no temperatures recorded yet</span>';
-  el("batteryLegend").innerHTML = battery.length ? battery.map(entry).join("") : "";
+function linkTraces() {
+  const link = (history && history.link) || {};
+  return LINK_SERIES
+    .map((series) => ({ ...series, points: link[series.key] || [] }))
+    .filter((trace) => trace.points.length);
+}
+
+// Percent for anything on the link panel, volts for the battery, degrees for the rest.
+function unitOf(key) {
+  if (LINK_SERIES.some((series) => series.key === key)) {
+    return { suffix: "%", scale: 100, decimals: 0 };
+  }
+  if (key === "battery") return { suffix: " V", scale: 1, decimals: VOLT_DECIMALS };
+  return { suffix: " \u00b0C", scale: 1, decimals: TEMP_DECIMALS };
+}
+
+function formatValue(key, value) {
+  const unit = unitOf(key);
+  return (value * unit.scale).toFixed(unit.decimals) + (unit.suffix === "%" ? "%" : unit.suffix);
+}
+
+// One descriptor per stacked panel, so the panels share the x axis and the range while
+// each keeps its own y scale -- and so adding a panel is one entry rather than a new branch
+// in every function that draws. The link panel's extent is fixed rather than fitted.
+function panels() {
+  const temperatures = tracesFor();
+  const battery = batteryTrace();
+  const link = linkTraces();
+  return [
+    { svgId: "tempChart", legendId: "legend", height: TEMP_HEIGHT,
+      empty: "no temperatures recorded yet",
+      groups: [{ key: "temperature", traces: temperatures,
+                 extent: extentOf(temperatures, MIN_TEMP_SPAN_C) }] },
+    // Battery and link quality share a panel with a scale each: volts on the left, percent
+    // on the right. Quality's extent is fixed whether or not there is data, so the panel
+    // still draws a 0-100% axis before the first frame carrying an attempt number arrives.
+    { svgId: "batteryChart", legendId: "batteryLegend", height: BATTERY_LINK_HEIGHT,
+      empty: "nothing recorded yet",
+      note: link.length ? "" : "no link data yet \u2014 waiting for frames that carry an "
+                             + "attempt number",
+      groups: [
+        { key: "battery", traces: battery, extent: extentOf(battery, MIN_BATTERY_SPAN_V) },
+        { key: "quality", traces: link, extent: LINK_EXTENT },
+      ] },
+  ];
+}
+
+function renderLegends(list) {
+  list.forEach((panel) => {
+    const entries = tracesOf(panel).map((trace) => {
+      const latest = trace.points[trace.points.length - 1];
+      return `<span><span class="swatch ${trace.className}"></span>`
+           + `${svgEscape(trace.name)} `
+           + `<b>${formatValue(trace.key, latest.mean)}</b></span>`;
+    });
+    el(panel.legendId).innerHTML = entries.length ? entries.join("")
+      : (panel.empty ? `<span class="muted">${panel.empty}</span>` : "");
+  });
 }
 
 function renderRanges() {
@@ -646,7 +797,7 @@ function renderRanges() {
 // as one picture rather than two things that happen to be stacked.
 function nearestAt(ts) {
   const rows = [];
-  tracesFor().concat(batteryTrace()).forEach((trace) => {
+  panels().flatMap(tracesOf).forEach((trace) => {
     let best = null;
     trace.points.forEach((point) => {
       if (!best || Math.abs(point.ts - ts) < Math.abs(best.ts - ts)) best = point;
@@ -659,30 +810,28 @@ function nearestAt(ts) {
 }
 
 function drawHover(ts, rows) {
-  [["tempChart", TEMP_HEIGHT, tracesFor()], ["batteryChart", BATTERY_HEIGHT, batteryTrace()]]
-    .forEach(([svgId, height, traces]) => {
-      const group = el(svgId).querySelector(`#${svgId}Hover`);
-      if (!group) return;
-      if (!rows.length) { group.innerHTML = ""; return; }
-      const span = Math.max(1, history.to - history.from);
-      const x = PAD_LEFT + ((ts - history.from) / span)
-              * (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
-      const extent = height === TEMP_HEIGHT
-        ? extentOf(tracesFor(), MIN_TEMP_SPAN_C) : extentOf(batteryTrace(), MIN_BATTERY_SPAN_V);
-      const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
-                   + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
-      if (extent) {
-        const plotHeight = height - PAD_TOP - PAD_BOTTOM;
-        rows.filter((row) => traces.some((trace) => trace.key === row.trace.key))
-          .forEach((row) => {
-            const y = PAD_TOP + (1 - (row.point.mean - extent.low)
-                    / (extent.high - extent.low)) * plotHeight;
-            parts.push(`<circle class="marker ${row.trace.className}" `
-                     + `cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${MARKER_RADIUS}"/>`);
-          });
-      }
-      group.innerHTML = parts.join("");
+  panels().forEach((panel) => {
+    const group = el(panel.svgId).querySelector(`#${panel.svgId}Hover`);
+    if (!group) return;
+    if (!rows.length) { group.innerHTML = ""; return; }
+    const span = Math.max(1, history.to - history.from);
+    const x = PAD_LEFT + ((ts - history.from) / span)
+            * (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
+    const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
+                 + `x2="${x.toFixed(1)}" y2="${panel.height - PAD_BOTTOM}"/>`];
+    const plotHeight = panel.height - PAD_TOP - PAD_BOTTOM;
+    rows.forEach((row) => {
+      // Each marker is placed on its own trace's scale, or a volts reading would be drawn
+      // against the percent axis and land somewhere meaningless.
+      const axis = groupFor(panel, row.trace.key);
+      if (!axis || !axis.extent) return;
+      const y = PAD_TOP + (1 - (row.point.mean - axis.extent.low)
+              / (axis.extent.high - axis.extent.low)) * plotHeight;
+      parts.push(`<circle class="marker ${row.trace.className}" `
+               + `cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${MARKER_RADIUS}"/>`);
     });
+    group.innerHTML = parts.join("");
+  });
 }
 
 function attachHover() {
@@ -702,13 +851,20 @@ function attachHover() {
       drawHover(ts, rows);
       el("readout").innerHTML = rows.length
         ? `${new Date(ts * 1000).toLocaleString()} — ` + rows.map((row) => {
-            const unit = row.trace.key === "battery" ? " V" : " °C";
-            const decimals = row.trace.key === "battery" ? VOLT_DECIMALS : TEMP_DECIMALS;
             const range = row.point.max > row.point.min
-              ? ` (${row.point.min.toFixed(decimals)}–${row.point.max.toFixed(decimals)})`
+              ? ` (${formatValue(row.trace.key, row.point.min)}–`
+                + `${formatValue(row.trace.key, row.point.max)})`
               : "";
-            return `${svgEscape(row.trace.name)} <b>${row.point.mean.toFixed(decimals)}`
-                 + `${unit}</b>${range}`;
+            // A quality figure on its own says a dip happened but not which fault caused
+            // it, and the two are fixed in completely different places.
+            const why = row.trace.key === "quality"
+                     && typeof row.point.delivery === "number"
+              ? ` [${(row.point.delivery * 100).toFixed(0)}% delivered, `
+                + `${row.point.attempts_per_reading.toFixed(2)} sends each`
+                + (row.point.missed ? `, ${row.point.missed} missed` : "") + "]"
+              : "";
+            return `${svgEscape(row.trace.name)} `
+                 + `<b>${formatValue(row.trace.key, row.point.mean)}</b>${range}${why}`;
           }).join(" · ")
         : "&nbsp;";
     };
@@ -726,13 +882,9 @@ async function refreshHistory() {
     history = await response.json();
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
     seriesOrder = Object.keys(history.sensors).sort();
-    const traces = tracesFor();
-    const battery = batteryTrace();
-    drawChart("tempChart", traces, TEMP_HEIGHT, extentOf(traces, MIN_TEMP_SPAN_C),
-              (value) => value.toFixed(1));
-    drawChart("batteryChart", battery, BATTERY_HEIGHT,
-              extentOf(battery, MIN_BATTERY_SPAN_V), (value) => value.toFixed(2));
-    renderLegends(traces, battery);
+    const list = panels();
+    list.forEach((panel) => drawChart(panel.svgId, panel));
+    renderLegends(list);
   } catch (error) {
     // Its own failure, reported in its own place: the banner belongs to the live cards
     // and a chart that cannot load says nothing about whether the sensor is alive.
