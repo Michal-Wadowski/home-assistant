@@ -331,18 +331,33 @@ void onSent(const esp_now_send_info_t * info, esp_now_send_status_t status) {
 // part cannot be skipped. Everything ABOVE the MAC can be, and is: no station netif, no
 // DHCP client, no lwIP, no association, and WIFI_STORAGE_RAM so the driver never writes
 // its config to NVS. The Arduino WiFi class brings all of that up; going straight to the
-// IDF calls avoids it. This runs once per cycle now that the node deep sleeps, so what it
-// costs is paid every ten seconds rather than once at boot.
-void startRadio(bool verbose) {
-  // Both are idempotent and needed before esp_wifi_start(), which posts driver events.
-  esp_netif_init();
-  esp_event_loop_create_default();
+// IDF calls avoids it. This is paid once per power-on now: light sleep keeps the driver
+// in RAM, so a cycle re-enables the RF front end and nothing more.
+// Survives the cycle now that light sleep keeps RAM: the driver, the ESP-NOW module and
+// the callback are set up once and then left alone. Only the RF front end is cycled.
+static bool radioInitialised = false;
+// Whether the RF front end is powered right now. Tracked so start/stop are idempotent and
+// so the measurement phase can assert the radio is down rather than assume it.
+static bool radioPowered = false;
 
-  wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
-  esp_err_t started = esp_wifi_init(&config);
+void startRadio(bool verbose) {
+  if (radioPowered) {
+    return;
+  }
+  esp_err_t started = ESP_OK;
+  if (!radioInitialised) {
+    // Both are idempotent and needed before esp_wifi_start(), which posts driver events.
+    esp_netif_init();
+    esp_event_loop_create_default();
+
+    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    started = esp_wifi_init(&config);
+    if (started == ESP_OK) {
+      esp_wifi_set_storage(WIFI_STORAGE_RAM); // no NVS writes, no flash wear, no delay
+      esp_wifi_set_mode(WIFI_MODE_STA);       // STA mode only for the MAC; never associates
+    }
+  }
   if (started == ESP_OK) {
-    esp_wifi_set_storage(WIFI_STORAGE_RAM);   // no NVS writes, no flash wear, no delay
-    esp_wifi_set_mode(WIFI_MODE_STA);         // STA mode only for the MAC; never associates
     started = esp_wifi_start();
   }
   if (started != ESP_OK) {
@@ -354,17 +369,26 @@ void startRadio(bool verbose) {
   // Quarter-dBm units, so the ladder's dBm values are multiplied by four.
   esp_wifi_set_max_tx_power((int8_t) (TX_POWER_DBM_QUARTERS[txPowerStep]));
 
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("esp_now_init failed -- nothing will be sent");
-    return;
+  if (!radioInitialised) {
+    if (esp_now_init() != ESP_OK) {
+      Serial.println("esp_now_init failed -- nothing will be sent");
+      return;
+    }
+    esp_now_register_send_cb(onSent);
   }
-  esp_now_register_send_cb(onSent);
 
+  // Re-added after every esp_wifi_start(): some IDF builds clear the peer table when the
+  // interface stops, and adding one that is already there is a cheap, harmless no-op.
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, gatewayMac, ESP_NOW_ETH_ALEN);
   peer.channel = ESPNOW_CHANNEL;
   peer.encrypt = false;
   esp_err_t peerAdded = esp_now_add_peer(&peer);
+  if (peerAdded == ESP_ERR_ESPNOW_EXIST) {
+    peerAdded = ESP_OK;
+  }
+  radioInitialised = true;
+  radioPowered = true;
   if (verbose) {
     uint8_t mac[6];
     esp_wifi_get_mac(WIFI_IF_STA, mac);
@@ -376,9 +400,14 @@ void startRadio(bool verbose) {
 }
 
 void stopRadio() {
-  esp_now_deinit();
+  if (!radioPowered) {
+    return;
+  }
+  // Only the RF front end. The driver, the ESP-NOW module and the peer table stay in RAM
+  // across the light sleep, so the next cycle skips the whole bring-up -- which used to be
+  // the most expensive thing the node did, repeated six times a minute.
   esp_wifi_stop();
-  esp_wifi_deinit();   // deep sleep tears it down anyway; explicit for the tethered path
+  radioPowered = false;
 }
 
 void waitForButtonRelease() {
@@ -401,11 +430,15 @@ void waitForButtonRelease() {
 // isPlugged() and not isConnected(): the first is bus power, the second is a host having
 // opened the port. Plugging in to flash without a terminal running must count as tethered,
 // or the node sleeps and takes the port away again.
-// Deep sleep takes USB down with it and a sleeping node cannot be flashed, so a genuine
-// power-on or reset -- not a deep-sleep wake -- pauses briefly to see whether a host turns
-// up. If one does, the node stays awake between cycles for that whole session, which keeps
-// the port alive for flashing and the console readable. On battery nothing is plugged, the
-// pause ends after USB_DETECT_MS, and every cycle after that is a real deep sleep.
+// Sleep takes USB down with it and a sleeping node cannot be flashed, so a genuine
+// power-on pauses briefly to see whether a host turns up. If one does, the node stays awake
+// between cycles for that whole session, which keeps the port alive for flashing and the
+// console readable. On battery nothing is plugged, the pause ends after USB_DETECT_MS, and
+// every cycle after that sleeps.
+//
+// isPlugged() is bus power, not a host, so ANY USB supply -- a charger, a power bank, a
+// hub -- counts as tethered and the node then never sleeps at all. That is a real cost:
+// it runs warm and flattens a cell. Run it from the battery alone to get the sleep.
 bool tethered() {
   return consoleEnabled;
 }
@@ -627,10 +660,17 @@ uint8_t readFrame() {
   return usable;
 }
 
-void buildFrame() {
+// `attempt` is 1 for the first transmission of a reading and counts up for each
+// retransmission, so the frame on air says which attempt it is. The gateway relays every
+// copy it receives, which makes the difference between the two failure modes readable from
+// the outside: a reading whose a=1 copy arrived was delivered first time and the node only
+// retried because the acknowledgement did not come back, while a reading that first shows
+// up as a=4 lost its first three attempts on the way out. The backoff is not sent because
+// it follows from the attempt number -- the ladder is fixed.
+void buildFrame(uint8_t attempt) {
   omittedFromFrame = 0;
-  int written = snprintf(framePayload, FRAME_BYTES, "{\"seq\":%lu,",
-                         (unsigned long) sequence);
+  int written = snprintf(framePayload, FRAME_BYTES, "{\"seq\":%lu,\"a\":%u,",
+                         (unsigned long) sequence, attempt);
   if (batteryPresent) {
     written += snprintf(framePayload + written, FRAME_BYTES - written,
                         "\"v\":%.3f,", batteryMilliVolts / 1000.0f);
@@ -674,10 +714,44 @@ void buildFrame() {
   }
   written += snprintf(framePayload + written, FRAME_BYTES - written, "]}");
   frameLength = (uint8_t) written;
-  if (omittedFromFrame > 0) {
+  if (omittedFromFrame > 0 && attempt == 1) {
+    // Once per reading, not once per retransmission.
     Serial.printf("WARNING %u sensor(s) did not fit the %u byte frame\n",
                   omittedFromFrame, (unsigned) FRAME_BYTES);
   }
+}
+
+// Waits out a backoff with the radio down and the chip asleep.
+//
+// The backoff used to be a plain delay() with the RF front end still powered: up to ten
+// seconds of a node doing nothing at transmit-idle current, which is most of what made a
+// bad link warm the board. Now the front end goes down, the chip light sleeps, and it
+// comes back up for the next attempt -- which costs nothing much, because the driver and
+// the peer table stay in RAM and only the PHY is cycled.
+//
+// The sleep bookkeeping is saved and restored so the cycle-level report still describes
+// the cycle's own sleep. The awake figure it prints is therefore an upper bound: backoff
+// sleeps happen inside the window it measures.
+void backoffSleep(uint32_t milliseconds) {
+  if (tethered()) {
+    delay(milliseconds);          // cannot sleep with a host attached; USB would drop
+    return;
+  }
+  const char * wakeReason = lastWakeReason;
+  unsigned long sleptMs = lastSleepMs;
+  unsigned long awakeMs = lastAwakeMs;
+  unsigned long awakeFrom = awakeSince;
+  int sleepResult = lastSleepResult;
+
+  stopRadio();
+  lightSleep((uint64_t) milliseconds * 1000ULL, false);
+  startRadio(false);
+
+  lastWakeReason = wakeReason;
+  lastSleepMs = sleptMs;
+  lastAwakeMs = awakeMs;
+  awakeSince = awakeFrom;
+  lastSleepResult = sleepResult;
 }
 
 // Sends the frame and waits it out, retrying on a real failure callback. Blocking is fine
@@ -686,9 +760,13 @@ void buildFrame() {
 // is the same frame.
 bool transmitFrame() {
   uint8_t attemptsLeft = MAX_RETRANSMISSIONS;
+  uint8_t attempt = 1;
   uint32_t backoffMs = RETRY_BACKOFF_FIRST_MS;
   const unsigned long startedAt = millis();
   for (;;) {
+    // Rebuilt every attempt, because the attempt number is part of what goes on air.
+    // Formatting ~120 bytes costs microseconds against a 500 ms ACK window.
+    buildFrame(attempt);
     ackArrived = false;
     esp_now_send(gatewayMac, (const uint8_t *) framePayload, frameLength);
 
@@ -715,10 +793,10 @@ bool transmitFrame() {
     }
     attemptsLeft--;
     retransmissions++;
+    attempt++;
 
-    // Wait before trying again, doubling each time. delay() yields, so the WiFi task keeps
-    // running and the watchdog stays fed through even the longest of these.
-    delay(backoffMs);
+    // Wait before trying again, doubling each time -- asleep, with the radio down.
+    backoffSleep(backoffMs);
     backoffMs = (backoffMs * 2 > RETRY_BACKOFF_MAX_MS) ? RETRY_BACKOFF_MAX_MS
                                                        : backoffMs * 2;
   }
@@ -792,16 +870,23 @@ void setup() {
   bindSensors();
 }
 
-// Ends the cycle. Deep sleep does not return: the chip restarts and setup() runs again,
-// which is why sequence, txPowerStep and the boot counters live in RTC memory. ~5 uA here
-// against ~130 uA for light sleep, and with the divider switched to GPIO4 the board should
-// settle near the LDO's own quiescent draw.
+// Ends the cycle.
 //
 // Tethered, it waits awake instead -- deep sleep would drop USB every cycle and there would
 // be no way to flash the board or read the console.
+// Light sleep, not deep. Deep sleep is cheaper per second -- a few uA against roughly a
+// hundred -- but it restarts the program every cycle, and the restart is not free: the
+// bootloader reloads the image, setup() runs again, the calibration self-test runs again,
+// and the whole WiFi and ESP-NOW stack is initialised from nothing, six times a minute.
+// Light sleep keeps RAM, so all of that happens once and the wake costs microseconds.
+// Which one wins depends on the duty cycle, and at 10 s the wake work is the larger term.
+//
+// It also means the radio is ready the moment the node wakes rather than being rebuilt
+// each time, which is one fewer thing between a reading and the gateway.
 void sleepUntilNextCycle() {
   if (tethered()) {
-    report();
+    // report() has already run for this cycle in loop(); calling it again here printed
+    // every line twice.
     delay(CYCLE_SECONDS * 1000UL);
     return;
   }
@@ -809,34 +894,48 @@ void sleepUntilNextCycle() {
   // left driving LOW would waste 700 uA -- far more than everything else here put together.
   pinMode(ONE_WIRE_PIN, INPUT);
   pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);   // opens the divider, 21 uA
-  esp_sleep_enable_timer_wakeup((uint64_t) CYCLE_SECONDS * MICROSECONDS_PER_SECOND);
-  esp_deep_sleep_start();                    // no return
+  lightSleep((uint64_t) CYCLE_SECONDS * MICROSECONDS_PER_SECOND, false);
 }
 
 void loop() {
   // Cheap: one register read until a cable actually appears.
   enableConsoleIfPlugged();
 
-  // One duty cycle per call. Sequential on purpose: every wait here is a sleep, so there
-  // is nothing to interleave and the order of events is the program.
+  // One duty cycle per call, in three phases that never overlap. The separation is
+  // enforced here rather than assumed: on a scope the conversion and the transmit bursts
+  // have to be distinguishable, or a current trace cannot be read at all -- and a failed
+  // transmit stretches its phase to seconds, which is exactly when the two would otherwise
+  // run into each other.
 
-  // 1. Tell every sensor to convert, then sleep through it. One broadcast converts the
-  //    whole bus at once, so six sensors cost the same 750 ms as one.
+  // PHASE 1 -- MEASURE. The radio is provably down for all of it: stopRadio() is
+  //   idempotent, so this costs nothing when the last cycle already left it down, and
+  //   guarantees it when a retry path did not. One broadcast converts the whole bus at
+  //   once, so six sensors cost the same 750 ms as one.
+  stopRadio();
   sensors.requestTemperatures();
   // Light sleep, not deep: 810 ms at ~130 uA is 0.1 mA*s, and deep sleeping it would mean
   // carrying "a conversion is in flight" across a program restart for no measurable gain.
   lightSleep((uint64_t) (CONVERSION_MS + CONVERSION_MARGIN_MS) * 1000ULL, false);
 
-  // 2. Read them. The radio is still down, which is the quietest moment for the ADC too.
+  // Still phase 1: read the scratchpads and sample the cell. The radio is down, which is
+  // also the quietest moment the ADC will get.
   uint8_t usable = readFrame();
   sampleBattery();
 
-  // 3. Send, retrying. The radio comes up only for this.
+  // The boundary. Everything the measurement needed is now parked before any RF starts:
+  // the divider stops conducting, and the 1-Wire line goes high-Z so its 4.7k pull-up
+  // holds it with nothing driving. After this point no sensor draws and no conversion is
+  // in flight, so whatever the scope shows during a transmit is the radio and only the
+  // radio -- however many retries it takes.
+  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);
+  pinMode(ONE_WIRE_PIN, INPUT);
+
+  // PHASE 2 -- TRANSMIT. The radio comes up only for this, and goes down again for every
+  //   backoff in between.
   if (usable == 0 && !batteryPresent) {
     // Nothing worth a transmission: no reading and no cell voltage either.
     emptyFrames++;
   } else {
-    buildFrame();
     startRadio(false);
     bool ok = transmitFrame();
     stopRadio();
@@ -849,7 +948,7 @@ void loop() {
   }
   report();
 
-  // 4. End the cycle. Standalone this is a deep sleep and does not return -- the chip
-  //    restarts into setup() for the next one.
+  // PHASE 3 -- IDLE. A light sleep, so this returns and loop() simply runs again with
+  //   every bit of setup still in RAM.
   sleepUntilNextCycle();
 }

@@ -3,3 +3,7 @@ build/
 *.bin
 *.elf
 *.map
+
+# Python bytecode from running the service or its tests locally
+__pycache__/
+*.pyc
