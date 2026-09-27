@@ -41,11 +41,11 @@
 // and 4.2 V through a 2:1 divider is 2.10 V, so a full cell sits inside the range with
 // headroom for the 4.25-4.3 V a charger may briefly present.
 //
-// ON BATTERY, SWITCH THE DIVIDER. Tied permanently to ground it conducts 4.2/200k = 21 uA
-// every second of every day. Take its low end to a spare GPIO instead of GND, drive that
-// pin LOW for the moment of the reading and leave it INPUT otherwise; only leakage flows
-// then. Not implemented here because the divider is not wired yet and the pin is the
-// user's choice.
+// DO NOT SWITCH THE DIVIDER'S LOW END FROM A GPIO. It looks like a way to save the 21 uA
+// the divider draws, but whenever that GPIO is not driven -- between readings, and at boot
+// before any code runs -- the tap floats up through the top resistor to the full cell
+// voltage, 4.2 V on an ADC pin rated to VDD + 0.3 V. The low end goes to GND. To cut the
+// current, use 1M + 1M instead (2.1 uA); the 100nF keeps the ADC reading accurate.
 
 #include <WiFi.h>
 #include <esp_now.h>
@@ -54,6 +54,7 @@
 #include <esp_netif.h>
 #include <esp_event.h>
 #include <driver/gpio.h>
+#include <esp_phy_init.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "Calibration.h"
@@ -111,16 +112,15 @@ static const float SENSOR_MAX_VALID_C = 125.0f;
 
 // --- battery ---------------------------------------------------------------------------
 static const uint8_t BATTERY_ADC_PIN = 3;          // ADC1_CH3
-// The divider's low end, if it is taken to a GPIO instead of GND. Held as an input
-// (high-Z) except for the moment of the reading, when it is driven LOW -- so the divider
-// conducts only while it is being measured instead of 4.2/200k = 21 uA every second of
-// every day. That is about a tenth of the measured 200 uA sleep current, and the only part
-// of it firmware can do anything about.
+// The divider's low end is wired straight to GND. GPIO4 is shorted to ground on the board
+// and this firmware never configures it -- driving it HIGH would be a dead short, and there
+// is nothing to gain from driving it at all.
 //
-// Harmless if the divider is still wired to GND: this pin is then connected to nothing and
-// driving it changes no current anywhere. GPIO4 has no strapping role, is not a flash pin
-// and is not the USB pair.
-static const uint8_t BATTERY_DIVIDER_GND_PIN = 4;
+// It was once switched from firmware to save the divider's 21 uA, which floated the tap to
+// full cell voltage between readings and put 4.2 V on GPIO3 -- including at boot, before
+// any code ran. A hard ground is the only arrangement with no window where that can
+// happen. To get the 21 uA back, raise the divider to 1M + 1M (2.1 uA); the 100nF keeps
+// the ADC's source impedance low enough to sample it accurately.
 // Cell volts per pin volt. Trim against a meter rather than trusting the resistors: 1%
 // parts leave about 2% of ratio error, which at 4.2 V is 80 mV.
 static const float BATTERY_DIVIDER_RATIO = 2.0f;
@@ -131,6 +131,45 @@ static const uint8_t BATTERY_SAMPLES = 16;
 // cuts off at 2.5-3.0 V and an unprotected cell is damaged below that.
 static const uint16_t BATTERY_ABSENT_BELOW_MV = 2000;
 static const uint16_t BATTERY_LOW_MV = 3400;
+
+// --- supply arrangement ----------------------------------------------------------------
+// The cell feeds the board's 5V pin, so the on-board 3.3 V LDO sits between it and the
+// chip. The ADC divider taps the cell directly, ahead of the LDO, so every threshold below
+// is true cell voltage and does not move with load.
+//
+// While the cell is above ~3.55 V the LDO regulates and the chip sees a steady 3.3 V. Below
+// that it drops out and the chip sees the cell minus the dropout. The regulator's part is
+// not identified (the marking decides between an ME6211 at ~100 mV and an XC6206 at
+// ~250 mV), so the worse figure is used.
+static const uint16_t LDO_DROPOUT_BURST_MV = 250;    // at a ~100 mA transmit burst
+// ESP32-C3 brownout detector at level 7, the lowest, which this build selects
+// (CONFIG_ESP_BROWNOUT_DET_LVL=7). Published as ~2.5 V; the table is not shipped here.
+static const uint16_t CHIP_BROWNOUT_MV = 2500;
+// The cell's own sag under a burst, which the between-transmissions ADC reading omits.
+static const uint16_t CELL_SAG_BURST_MV = 15;
+static const uint16_t CUTOFF_MARGIN_MV = 185;
+// Where a burst would brown the chip out through the LDO in dropout: 2.95 V.
+static const uint16_t CHIP_FLOOR_MV = CHIP_BROWNOUT_MV + LDO_DROPOUT_BURST_MV
+                                    + CELL_SAG_BURST_MV + CUTOFF_MARGIN_MV;
+// The Li-ion's own discharge limit. Below this the cell is damaged, protected pack or not.
+static const uint16_t CELL_MIN_MV = 3000;
+
+// --- undervoltage cutoff ---------------------------------------------------------------
+// Whichever limit is higher. With the LDO in the path it is the cell: the chip would keep
+// running down to ~2.95 V, so the node uses the whole Li-ion range and stops at the point
+// where continuing would harm the cell rather than the electronics.
+static const uint16_t BATTERY_CUTOFF_MV =
+    CELL_MIN_MV > CHIP_FLOOR_MV ? CELL_MIN_MV : CHIP_FLOOR_MV;                       // 3.00 V
+// Resume only once clearly recovering, not the moment it creeps back over the cutoff, or
+// the node oscillates in and out of shutdown around the threshold.
+static const uint16_t BATTERY_RESUME_MV = BATTERY_CUTOFF_MV + 150;                 // 3.15 V
+// One reading never shuts the node down. The ADC occasionally returns nonsense, and a
+// transmit burst can sag the rail for a moment; a real flat cell reads low every time.
+static const uint8_t BATTERY_CUTOFF_STRIKES = 3;
+// While parked: how often to wake, measure, report and look for a charging cell. One frame
+// a quarter hour is about a fortieth of the normal duty, so the cell is left alone -- and
+// unlike silence it says the node is alive and waiting rather than dead.
+static const uint32_t CUTOFF_RECHECK_SECONDS = 900;
 
 // --- radio and frame -------------------------------------------------------------------
 static const uint8_t MAX_RETRANSMISSIONS = 10;
@@ -219,6 +258,11 @@ RTC_DATA_ATTR static uint32_t sequenceStore = 0;
 // The last reset that was not a deep-sleep wake. After deep sleep esp_reset_reason() always
 // says DEEPSLEEP, which would hide a brownout; this keeps the real one visible in the frame.
 RTC_DATA_ATTR static int lastRealResetReason = 0;
+// The cutoff latch and its strike count live here so a park survives the deep sleep it
+// sleeps in. They do NOT survive a power cut, which is right: pulling the cell and putting
+// a charged one in should start clean rather than inherit a shutdown.
+RTC_DATA_ATTR static bool batteryCutoff = false;
+RTC_DATA_ATTR static uint8_t lowVoltageStrikes = 0;
 // Carried into the frame, so why the node restarted is visible on the web page. This is
 // what replaced blinking it out on the LED.
 static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
@@ -252,6 +296,11 @@ static unsigned long lastAwakeMs = 0;
 static unsigned long awakeSince = 0;
 static unsigned long lastSleepMs = 0;
 static int lastSleepResult = 0;
+// The same two figures, but for the 10 s cycle sleep only. lastSleepMs is overwritten by
+// the short conversion sleep before the frame is built, and it is the long sleep whose
+// current matters.
+static unsigned long cycleSleepMs = 0;
+static int cycleSleepResult = 0;
 
 void romText(const uint8_t * rom, char * out, uint8_t bytes) {
   for (uint8_t index = 0; index < bytes; index++) {
@@ -346,11 +395,28 @@ void startRadio(bool verbose) {
   }
   esp_err_t started = ESP_OK;
   if (!radioInitialised) {
+    // Throw away the saved RF calibration before the radio is first brought up, so this
+    // boot calibrates from scratch. The WiFi driver stores its calibration in NVS and every
+    // later boot reuses it (CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE, partial cal). One
+    // stored around a brownout left the radio's analog side partly powered through every
+    // sleep: ~20 mA instead of <1 mA, surviving resets and power-off because it lives in
+    // flash, cleared only by wiping NVS. Deleting it only after a brownout was not enough --
+    // the node recalibrated at once, on the same sagging supply, and saved another bad one.
+    // Deleting it on every boot means a bad calibration can never outlive the boot that
+    // made it. Cost: one full calibration and one small NVS write per boot, and with light
+    // sleep a boot is rare -- the parked low-battery state is the exception, at one per
+    // quarter hour.
+    esp_phy_erase_cal_data_in_nvs();
     // Both are idempotent and needed before esp_wifi_start(), which posts driver events.
     esp_netif_init();
     esp_event_loop_create_default();
 
     wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    // Keep the WiFi driver out of flash entirely. WIFI_STORAGE_RAM below only applies once
+    // the driver is up, and by then esp_wifi_init() has already written its defaults to
+    // NVS (nvs.net80211 was found there right after a reflash). Every flash write is a
+    // chance for a brownout to leave something half-written that outlives resets.
+    config.nvs_enable = 0;
     started = esp_wifi_init(&config);
     if (started == ESP_OK) {
       esp_wifi_set_storage(WIFI_STORAGE_RAM); // no NVS writes, no flash wear, no delay
@@ -427,8 +493,8 @@ void waitForButtonRelease() {
 // sleeping. Same timing, same everything else; USB simply stays up, so the console is
 // continuous and the board can always be reflashed. Unplugged, it really sleeps.
 //
-// isPlugged() and not isConnected(): the first is bus power, the second is a host having
-// opened the port. Plugging in to flash without a terminal running must count as tethered,
+// isPlugged() and not isConnected(): the first means a host is enumerating the device
+// (start-of-frame packets arriving), the second that software on it has opened the port. Plugging in to flash without a terminal running must count as tethered,
 // or the node sleeps and takes the port away again.
 // Sleep takes USB down with it and a sleeping node cannot be flashed, so a genuine
 // power-on pauses briefly to see whether a host turns up. If one does, the node stays awake
@@ -436,9 +502,9 @@ void waitForButtonRelease() {
 // console readable. On battery nothing is plugged, the pause ends after USB_DETECT_MS, and
 // every cycle after that sleeps.
 //
-// isPlugged() is bus power, not a host, so ANY USB supply -- a charger, a power bank, a
-// hub -- counts as tethered and the node then never sleeps at all. That is a real cost:
-// it runs warm and flattens a cell. Run it from the battery alone to get the sleep.
+// isPlugged() follows USB start-of-frame packets, which only a host sends -- it does not
+// look at VBUS. So a charger, a power bank, or a cell wired to the 5V pin all read as not
+// plugged and the node sleeps normally; only a computer keeps it awake.
 bool tethered() {
   return consoleEnabled;
 }
@@ -463,6 +529,32 @@ void detectHost() {
 
 // Brings the console up the first time a host is seen, and announces itself then rather
 // than at boot -- by the time anyone is reading, boot is long past.
+// Cycles in a row with no USB host before the node gives up tethered mode. isPlugged()
+// follows the host's start-of-frame packets and can glitch false for a moment, so one
+// miss is not enough -- two cycles is ~20 s of genuinely no host.
+static const uint8_t HOST_GONE_CYCLES = 2;
+static uint8_t hostMissingCycles = 0;
+
+// Leaves tethered mode once the host has gone. Without this it was a latch: a node that
+// once saw a computer waited awake, at ~20 mA, forever after the cable came out -- until a
+// reset, and indistinguishable from outside from a fault. The frame's "t":1 is what showed
+// it: every frame tethered while the only host was long unplugged.
+void releaseConsoleIfUnplugged() {
+  if (!consoleEnabled) {
+    return;
+  }
+  if (Serial.isPlugged()) {
+    hostMissingCycles = 0;
+    return;
+  }
+  if (++hostMissingCycles < HOST_GONE_CYCLES) {
+    return;
+  }
+  hostMissingCycles = 0;
+  Serial.end();
+  consoleEnabled = false;
+}
+
 void enableConsoleIfPlugged() {
   if (consoleEnabled || !Serial.isPlugged()) {
     return;
@@ -571,10 +663,8 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
 // percent out and non-linear at the ends. Read while the radio is down, which is the
 // quietest the node ever is.
 void sampleBattery() {
-  // Complete the divider only for the measurement.
-  pinMode(BATTERY_DIVIDER_GND_PIN, OUTPUT);
-  digitalWrite(BATTERY_DIVIDER_GND_PIN, LOW);
-  delayMicroseconds(200);          // let the 100nF at the tap settle through 50k
+  // The divider is hard-wired to ground, so the tap is always at half the cell voltage and
+  // the 100nF is already charged: nothing to wait for.
 
   uint32_t total = 0;
   for (uint8_t sample = 0; sample < BATTERY_SAMPLES; sample++) {
@@ -584,7 +674,6 @@ void sampleBattery() {
   batteryPresent = atCell >= BATTERY_ABSENT_BELOW_MV;
   batteryMilliVolts = batteryPresent ? (uint16_t) atCell : 0;
 
-  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);   // open the divider again
 }
 
 float medianOf(float * values, uint8_t count) {
@@ -679,6 +768,21 @@ void buildFrame(uint8_t attempt) {
   // brownout, and a boot count that keeps climbing is a node resetting in a loop.
   written += snprintf(framePayload + written, FRAME_BYTES - written,
                       "\"b\":%lu,\"r\":%d,", (unsigned long) bootCount, lastRealResetReason);
+  // How the previous cycle sleep actually went -- milliseconds asleep and the result code
+  // -- and "t":1 if the node is tethered and waiting awake instead. The ~20 mA fault looked
+  // identical from outside whether the chip was awake or asleep with something left on;
+  // these tell the two apart from the frames alone, without a USB host that would itself
+  // keep the node awake. Tethered is the one cheap case: an awake wait IS ~20 mA.
+  written += snprintf(framePayload + written, FRAME_BYTES - written,
+                      "\"sl\":%lu,\"sr\":%d,", (unsigned long) cycleSleepMs, cycleSleepResult);
+  if (tethered()) {
+    written += snprintf(framePayload + written, FRAME_BYTES - written, "\"t\":1,");
+  }
+  if (batteryCutoff) {
+    // Ahead of the sensor list, like b and r, so an overflow can never drop it: a reader
+    // has to be able to tell "parked to protect the cell" from "stopped transmitting".
+    written += snprintf(framePayload + written, FRAME_BYTES - written, "\"lv\":1,");
+  }
   written += snprintf(framePayload + written, FRAME_BYTES - written, "\"s\":[");
 
   bool first = true;
@@ -846,8 +950,9 @@ void setup() {
     // esp_reset_reason() always says DEEPSLEEP and would hide a brownout.
     lastRealResetReason = (int) resetReason;
     bootCount++;
-    if ((resetReason == ESP_RST_BROWNOUT || resetReason == ESP_RST_PWR_GLITCH)
-        && txPowerStep + 1 < TX_POWER_STEPS) {
+    const bool supplyGaveWay = resetReason == ESP_RST_BROWNOUT
+                            || resetReason == ESP_RST_PWR_GLITCH;
+    if (supplyGaveWay && txPowerStep + 1 < TX_POWER_STEPS) {
       txPowerStep++;
     }
   }
@@ -868,6 +973,67 @@ void setup() {
   sensors.begin();
   sensors.setWaitForConversion(false);   // conversions are slept through, never waited on
   bindSensors();
+}
+
+// Decides whether the node should park instead of running a normal cycle, and keeps the
+// latch up to date. Called right after the cell is sampled and before anything expensive.
+//
+// Deliberately does nothing when no cell is detected: on USB with the divider unwired the
+// tap floats and reads far below any threshold, and a node that shut itself down because it
+// could not see a battery would be impossible to work on.
+bool updateBatteryCutoff() {
+  if (!batteryPresent) {
+    // Nothing to protect, so the latch is meaningless -- and left set it would keep
+    // flagging every frame as parked while the node ran perfectly normally on USB.
+    batteryCutoff = false;
+    lowVoltageStrikes = 0;
+    return false;
+  }
+  if (batteryCutoff) {
+    if (batteryMilliVolts >= BATTERY_RESUME_MV) {
+      batteryCutoff = false;
+      lowVoltageStrikes = 0;
+      Serial.printf("cell back to %.3fV, resuming normal cycles\n",
+                    batteryMilliVolts / 1000.0f);
+      return false;
+    }
+    return true;
+  }
+  if (batteryMilliVolts >= BATTERY_CUTOFF_MV) {
+    lowVoltageStrikes = 0;
+    return false;
+  }
+  if (lowVoltageStrikes < BATTERY_CUTOFF_STRIKES) {
+    lowVoltageStrikes++;
+  }
+  if (lowVoltageStrikes < BATTERY_CUTOFF_STRIKES) {
+    Serial.printf("cell at %.3fV, below %.3fV cutoff (%u/%u)\n",
+                  batteryMilliVolts / 1000.0f, BATTERY_CUTOFF_MV / 1000.0f,
+                  lowVoltageStrikes, BATTERY_CUTOFF_STRIKES);
+    return false;
+  }
+  batteryCutoff = true;
+  Serial.printf("cell at %.3fV: shutting down to protect it, rechecking every %lu s\n",
+                batteryMilliVolts / 1000.0f, (unsigned long) CUTOFF_RECHECK_SECONDS);
+  return true;
+}
+
+// Parks the node in the deepest sleep it has, for far longer than a duty cycle.
+//
+// Deep sleep here, not the light sleep a normal cycle uses: a few uA against roughly a
+// hundred, and there is no RAM worth keeping -- everything that has to survive is already
+// in RTC memory, including the latch that brought us here. Tethered it waits awake instead,
+// because taking USB down would make a node with a flat cell impossible to reflash, which
+// is exactly when you most need to.
+void parkUntilRecheck() {
+  report();
+  if (tethered()) {
+    delay(CUTOFF_RECHECK_SECONDS * 1000UL);
+    return;
+  }
+  pinMode(ONE_WIRE_PIN, INPUT);
+  esp_sleep_enable_timer_wakeup((uint64_t) CUTOFF_RECHECK_SECONDS * MICROSECONDS_PER_SECOND);
+  esp_deep_sleep_start();          // no return; the chip restarts into setup()
 }
 
 // Ends the cycle.
@@ -893,12 +1059,14 @@ void sleepUntilNextCycle() {
   // Nothing sinks or sources through the sleep: the 1-Wire bus has a 4.7k pull-up, so a pin
   // left driving LOW would waste 700 uA -- far more than everything else here put together.
   pinMode(ONE_WIRE_PIN, INPUT);
-  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);   // opens the divider, 21 uA
   lightSleep((uint64_t) CYCLE_SECONDS * MICROSECONDS_PER_SECOND, false);
+  cycleSleepMs = lastSleepMs;
+  cycleSleepResult = lastSleepResult;
 }
 
 void loop() {
   // Cheap: one register read until a cable actually appears.
+  releaseConsoleIfUnplugged();
   enableConsoleIfPlugged();
 
   // One duty cycle per call, in three phases that never overlap. The separation is
@@ -909,25 +1077,37 @@ void loop() {
 
   // PHASE 1 -- MEASURE. The radio is provably down for all of it: stopRadio() is
   //   idempotent, so this costs nothing when the last cycle already left it down, and
-  //   guarantees it when a retry path did not. One broadcast converts the whole bus at
-  //   once, so six sensors cost the same 750 ms as one.
+  //   guarantees it when a retry path did not.
   stopRadio();
-  sensors.requestTemperatures();
-  // Light sleep, not deep: 810 ms at ~130 uA is 0.1 mA*s, and deep sleeping it would mean
-  // carrying "a conversion is in flight" across a program restart for no measurable gain.
-  lightSleep((uint64_t) (CONVERSION_MS + CONVERSION_MARGIN_MS) * 1000ULL, false);
 
-  // Still phase 1: read the scratchpads and sample the cell. The radio is down, which is
-  // also the quietest moment the ADC will get.
-  uint8_t usable = readFrame();
+  // The cell comes first, before anything is spent. It is the cheapest measurement the node
+  // makes and it decides whether the rest of the cycle should happen at all -- there is no
+  // sense burning 810 ms of conversion on a battery that is about to be protected from
+  // exactly that kind of spending. The radio being down also makes this the quietest
+  // moment the ADC will get.
   sampleBattery();
+  const bool parked = updateBatteryCutoff();
+
+  uint8_t usable = 0;
+  if (parked) {
+    // No conversion while parked. RAM survives a light sleep, so the slots would otherwise
+    // still hold the last real readings and go out as though they were fresh.
+    for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
+      slots[index].valid = false;
+    }
+  } else {
+    // One broadcast converts the whole bus at once, so six sensors cost the same 750 ms as
+    // one. Light sleep, not deep: 810 ms at ~130 uA is 0.1 mA*s, and deep sleeping it would
+    // mean carrying "a conversion is in flight" across a restart for no measurable gain.
+    sensors.requestTemperatures();
+    lightSleep((uint64_t) (CONVERSION_MS + CONVERSION_MARGIN_MS) * 1000ULL, false);
+    usable = readFrame();
+  }
 
   // The boundary. Everything the measurement needed is now parked before any RF starts:
-  // the divider stops conducting, and the 1-Wire line goes high-Z so its 4.7k pull-up
-  // holds it with nothing driving. After this point no sensor draws and no conversion is
-  // in flight, so whatever the scope shows during a transmit is the radio and only the
-  // radio -- however many retries it takes.
-  pinMode(BATTERY_DIVIDER_GND_PIN, INPUT);
+  // the 1-Wire line goes high-Z so its 4.7k pull-up holds it with nothing driving. After
+  // this point no sensor draws and no conversion is in flight, so whatever the scope shows
+  // during a transmit is the radio, the divider's constant 21 uA, and nothing else.
   pinMode(ONE_WIRE_PIN, INPUT);
 
   // PHASE 2 -- TRANSMIT. The radio comes up only for this, and goes down again for every
@@ -946,9 +1126,13 @@ void loop() {
     }
     sequence++;                  // resolved either way; a lost frame leaves a real gap
   }
-  report();
 
-  // PHASE 3 -- IDLE. A light sleep, so this returns and loop() simply runs again with
-  //   every bit of setup still in RAM.
+  // PHASE 3 -- IDLE, or parked. Parked is a deep sleep far longer than a duty cycle, so the
+  //   flat cell is left alone; the frame above has already said why.
+  if (parked) {
+    parkUntilRecheck();
+    return;
+  }
+  report();
   sleepUntilNextCycle();
 }
