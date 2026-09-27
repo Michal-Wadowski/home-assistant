@@ -175,9 +175,10 @@ const ESPNOW = "/espnow";
 // The sensor node's MAC. Left empty would work too -- the page falls back to whichever
 // source is transmitting -- but naming it keeps the reading honest if another node appears,
 // and the fallback only fires when there is exactly one source. Replaced the original
-// board (90:da:72:87:58:80) on 2026-09-21; that MAC stays in the bus and in the recorded
-// history until it ages out, which is why this has to be right rather than inferred.
-const SENSOR = "98:c3:77:8f:3a:08";
+// board (90:da:72:87:58:80) on 2026-09-21, then 98:c3:77:8f:3a:08, now this one since
+// 2026-09-27. Old MACs stay in the bus and in the recorded history until they age out,
+// which is why this has to be right rather than inferred.
+const SENSOR = "98:c3:77:8f:a1:4c";
 // One frame per ~10 s, so five minutes is about thirty frames: enough for the ratio to
 // mean something, still recent enough to reflect the link as it is. A 30 s window would
 // hold three samples and let a single lost frame read as 33% loss.
@@ -343,6 +344,13 @@ async function tick() {
 
     if (!state) {
       setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
+    } else if (isParked(packet)) {
+      // Checked before staleness: a parked node reports only every quarter hour, and the
+      // generic "missing cycles" warning would send you looking for a radio fault.
+      setBanner(`Battery at ${packet.json.v.toFixed(2)} V — below the `
+                + `${CUTOFF_VOLTS.toFixed(2)} V cutoff, so the node has shut itself down to `
+                + `protect the cell. It wakes every ${CUTOFF_RECHECK_MINUTES} min to check, `
+                + "and resumes on its own once the cell is charged.", "warn");
     } else if (state.age_seconds > STALE_AFTER_SECONDS) {
       setBanner(`No frame for ${state.age_seconds.toFixed(0)} s against a ${CYCLE_SECONDS} s cycle — `
                 + "the node is missing cycles, asleep, or the relay is held down.", "bad");
@@ -428,11 +436,15 @@ function statusOf(sensor) {
 // Li-ion bands. Deliberately a label and not a percentage: state of charge from open
 // circuit voltage is already approximate for this chemistry, and under a transmitting
 // load it is worse, so a number like "63%" would be more precise than it is true.
+// The cell feeds the board's regulator, so the whole Li-ion range is usable and the node
+// parks itself at the firmware's cutoff. Keep CUTOFF_VOLTS in step with BATTERY_CUTOFF_MV.
+const CUTOFF_VOLTS = 3.00;
+const CUTOFF_RECHECK_MINUTES = 15;
 const BATTERY_BANDS = [
   [4.00, "full", "q4"],
   [3.70, "good", "q3"],
-  [3.55, "half", "q2"],
-  [3.40, "low", "q1"],
+  [3.50, "half", "q2"],
+  [3.25, "low", "q1"],
   [0.00, "critical", "q0"],
 ];
 
@@ -449,11 +461,24 @@ function renderBattery(packet) {
     note.className = "note";
     return;
   }
-  const [, label, colour] = BATTERY_BANDS.find(([floor]) => volts >= floor);
   value.textContent = volts.toFixed(2) + " V";
+  if (isParked(packet)) {
+    // The node has stopped itself to protect the cell. Said outright, because otherwise it
+    // looks like a dead node: frames every quarter hour and no temperatures in them.
+    value.className = "value q0";
+    note.textContent = `parked below ${CUTOFF_VOLTS.toFixed(2)} V cutoff`;
+    note.className = "note alert";
+    return;
+  }
+  const [, label, colour] = BATTERY_BANDS.find(([floor]) => volts >= floor);
   value.className = "value " + colour;
   note.textContent = label;
   note.className = (label === "low" || label === "critical") ? "note alert" : "note";
+}
+
+// The firmware sets "lv":1 on every frame it sends while parked for low voltage.
+function isParked(packet) {
+  return !!(packet && packet.json && packet.json.lv === 1);
 }
 
 // One card per sensor, each standing on its own. Deliberately no average across them:
