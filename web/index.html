@@ -110,6 +110,26 @@
   .cleaner-note { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
                   min-height: 18px; }
   .cleaner-note.alert { color: var(--bad); }
+  /* Oscillating fan. The offset track shades the part a sweep of the current width can
+     be centred in, so the limit is visible before the thumb hits it. */
+  .fan { display: grid; grid-template-columns: 7em 1fr 4.5em; gap: 14px 12px;
+         align-items: center; max-width: 640px; margin-bottom: 6px; }
+  .fan label { color: var(--muted); font-size: 13px; }
+  .fan output { font-variant-numeric: tabular-nums; text-align: right; }
+  .fan input[type=range] { -webkit-appearance: none; appearance: none; width: 100%;
+                           height: 8px; border-radius: 4px; background: var(--line);
+                           outline: none; margin: 10px 0; }
+  .fan input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px;
+      height: 22px; border-radius: 50%; background: var(--fg); cursor: pointer; }
+  .fan input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border: 0;
+      border-radius: 50%; background: var(--fg); cursor: pointer; }
+  .fan input[type=range]:disabled::-webkit-slider-thumb { background: var(--muted); }
+  .fan input[type=range]:disabled::-moz-range-thumb { background: var(--muted); }
+  .fan-actions { margin: 4px 0 6px; }
+  .fan-actions button { font: inherit; font-size: 14px; color: var(--fg); background: var(--panel);
+                        border: 1px solid var(--line); border-radius: 9px; padding: 8px 16px;
+                        cursor: pointer; }
+  .fan-actions button:disabled { color: var(--muted); cursor: default; }
 </style>
 </head>
 <body>
@@ -167,6 +187,23 @@
 </div>
 <div class="cleaner-note" id="cleanerNote">waiting for the cleaner&hellip;</div>
 
+<h2>Fan</h2>
+<div class="fan">
+  <label for="fanPower">power</label>
+  <input type="range" id="fanPower" min="0" max="22" step="1" value="0">
+  <output id="fanPowerOut">&ndash;</output>
+  <label for="fanSwing">swing</label>
+  <input type="range" id="fanSwing" min="0" max="120" step="1" value="30">
+  <output id="fanSwingOut">&ndash;</output>
+  <label for="fanOffset">direction</label>
+  <input type="range" id="fanOffset" min="-60" max="60" step="1" value="0">
+  <output id="fanOffsetOut">&ndash;</output>
+</div>
+<div class="fan-actions">
+  <button id="fanZero" title="Set swing to 0, turn the direction slider until the head points straight ahead, then press this">Set as centre</button>
+</div>
+<div class="cleaner-note" id="fanNote">waiting for the fan&hellip;</div>
+
 <h2>Temperatures</h2>
 <div class="grid" id="sensorCards">
   <div class="card"><div class="label">sensors</div>
@@ -193,8 +230,8 @@
   <tbody id="gateways"><tr><td colspan="4" class="muted">loading&hellip;</td></tr></tbody>
 </table>
 <table style="margin-top:10px">
-  <thead><tr><th>client</th><th>device</th><th>packets</th><th>last seen</th></tr></thead>
-  <tbody id="clients"><tr><td colspan="4" class="muted">loading&hellip;</td></tr></tbody>
+  <thead><tr><th>client</th><th>device</th><th>signal</th><th>packets</th><th>last seen</th></tr></thead>
+  <tbody id="clients"><tr><td colspan="5" class="muted">loading&hellip;</td></tr></tbody>
 </table>
 
 <footer id="footer">&nbsp;</footer>
@@ -302,15 +339,77 @@ function renderLink(link, state) {
 const KNOWN_CLIENTS = { [SENSOR]: "temperature node", [DUST_NODE]: "dust node",
                         "90:da:72:87:58:80": "air cleaner" };
 
+// The fan talks to this service over WiFi, not through the bus, so the bus never lists it;
+// its row is added from the fan's own reports. Lost = what it sent minus what arrived.
+let fanStatus = null;
+
+function fanClientRow() {
+  const report = fanStatus && fanStatus.report;
+  if (!report) return "";
+  const lost = fanStatus.sent - fanStatus.received;
+  return `<tr><td class="mac" title="${report.ip || ""}">${(report.mac || report.ip || "wifi").toLowerCase()}</td>`
+    + `<td>fan (WiFi)</td>`
+    + (fanStatus.online ? `<td>${report.rssi} dBm</td>`
+       : offlineCell(`silent for ${Math.round(fanStatus.age_seconds)} s, last ${report.rssi} dBm`))
+    + `<td title="since the fan or this service last restarted">${fanStatus.sent} sent / ${fanStatus.received} received`
+    + `${lost > 0 ? ` <span class="muted">(${lost} lost)</span>` : ""}</td>`
+    + `<td class="muted">${fanStatus.age_seconds.toFixed(0)} s ago</td></tr>`;
+}
+
+let lastClientSources = null;
+
+// ESP-NOW nodes have no RSSI on the bus; their "signal" is the link score the service works
+// out from sequence and attempt numbers. Fetched per node at a slower pace than the table.
+const CLIENT_LINK_REFRESH_MS = 10000;
+const clientLinks = {};
+
+function offlineCell(detail) {
+  return `<td class="q0" title="${detail}">offline</td>`;
+}
+
+function linkCell(link, ageSeconds) {
+  if (link && link.offline) {
+    return offlineCell(`silent for ${Math.round(link.silent_seconds)} s`);
+  }
+  // Nothing at all in the window, but the bus still remembers the node: it went quiet.
+  if (link && link.readings === 0 && ageSeconds > link.window_seconds) {
+    return offlineCell(`silent for ${Math.round(ageSeconds)} s`);
+  }
+  if (!link || link.bars === null || link.bars === undefined) {
+    return '<td class="muted" title="no attempt data yet">&ndash;</td>';
+  }
+  const detail = `${link.readings} frames in ${Math.round(link.window_seconds / 60)} min: `
+    + `${(link.delivery_rate * 100).toFixed(0)}% delivered, `
+    + `${link.attempts_per_reading.toFixed(2)} sends each`;
+  return `<td class="q${link.bars}" title="${detail}">`
+    + `${"\u25cf".repeat(link.bars)}${"\u25cb".repeat(MAX_BARS - link.bars)} `
+    + `${link.quality_percent.toFixed(0)}%</td>`;
+}
+
+async function refreshClientLinks() {
+  const macs = Object.keys(lastClientSources || {});
+  await Promise.all(macs.map(async (mac) => {
+    try {
+      const response = await fetch(`/home-assistant/link?src=${encodeURIComponent(mac)}`);
+      if (response.ok) clientLinks[mac] = await response.json();
+    } catch (error) {
+      delete clientLinks[mac];
+    }
+  }));
+  renderClients(lastClientSources);
+}
+
 function renderClients(sources) {
+  lastClientSources = sources;
   const entries = Object.entries(sources || {})
     .sort(([, a], [, b]) => a.age_seconds - b.age_seconds);
-  el("clients").innerHTML = entries.length === 0
-    ? '<tr><td colspan="4" class="muted">no client heard yet</td></tr>'
-    : entries.map(([mac, s]) => `<tr><td class="mac">${mac}</td>`
+  const busRows = entries.map(([mac, s]) => `<tr><td class="mac">${mac}</td>`
         + `<td${KNOWN_CLIENTS[mac] ? "" : ' class="muted"'}>${KNOWN_CLIENTS[mac] || "unknown"}</td>`
+        + linkCell(clientLinks[mac], s.age_seconds)
         + `<td>${s.packets}</td>`
         + `<td class="muted">${s.age_seconds.toFixed(0)} s ago</td></tr>`).join("");
+  const rows = busRows + fanClientRow();
+  el("clients").innerHTML = rows || '<tr><td colspan="5" class="muted">no client heard yet</td></tr>';
 }
 
 function renderGateways(gateways) {
@@ -1290,6 +1389,150 @@ el("cleanerMute").addEventListener("click", (event) => {
 });
 refreshCleaner();
 setInterval(refreshCleaner, CLEANER_REFRESH_MS);
+
+// --- fan --------------------------------------------------------------------------------
+// Sliders show the settings, not the fan: the ESP picks them up on its next report, a
+// second away, and the note underneath says where the head actually is. A slider being
+// dragged is left alone by the refresh, or the poll would yank it back mid-gesture.
+const FAN = "/home-assistant/fan";
+const FAN_REFRESH_MS = 1000;
+const FAN_SEND_DELAY_MS = 150;
+const FAN_TRAVEL = 120;
+const FAN_OFFSET_LIMIT = FAN_TRAVEL / 2;
+const fanSliders = { power: el("fanPower"), swing: el("fanSwing"), offset: el("fanOffset") };
+let fanDragging = null;
+let fanSendTimer = null;
+
+// Mirrors the service's clamp: half the sweep, rounded up, must fit on each side.
+function fanOffsetLimits(swing) {
+  const limit = FAN_OFFSET_LIMIT - Math.ceil(swing / 2);
+  return [-limit, limit];
+}
+
+function signedDegrees(value) {
+  return (value > 0 ? "+" : "") + value + "\u00b0";
+}
+
+function showFanValues() {
+  const swing = Number(fanSliders.swing.value);
+  const [low, high] = fanOffsetLimits(swing);
+  const offset = Math.min(Math.max(Number(fanSliders.offset.value), low), high);
+  fanSliders.offset.value = offset;
+  const percent = (value) => (100 * (value + FAN_OFFSET_LIMIT) / FAN_TRAVEL).toFixed(2) + "%";
+  const style = getComputedStyle(document.documentElement);
+  const allowed = style.getPropertyValue("--series-0").trim();
+  const blocked = style.getPropertyValue("--line").trim();
+  fanSliders.offset.style.background = `linear-gradient(to right, ${blocked} ${percent(low)}, `
+    + `${allowed} ${percent(low)}, ${allowed} ${percent(high)}, ${blocked} ${percent(high)})`;
+  el("fanPowerOut").textContent = fanSliders.power.value === "0" ? "off" : fanSliders.power.value;
+  el("fanSwingOut").textContent = swing === 0 ? "still" : swing + "\u00b0";
+  el("fanOffsetOut").textContent = signedDegrees(offset);
+}
+
+function showFanProblem(message) {
+  el("fanNote").textContent = message;
+  el("fanNote").className = "cleaner-note alert";
+}
+
+function renderFan(status) {
+  const note = el("fanNote");
+  fanStatus = status;
+  renderClients(lastClientSources);
+  // The panel has priority: while it is on the sliders only show what it set.
+  const panelInControl = Boolean(status.online && status.report
+    && (status.report.mode === "panel" || status.report.mode === "parking"));
+  for (const slider of Object.values(fanSliders)) slider.disabled = panelInControl;
+  if (panelInControl) fanDragging = null;
+  // Zeroing needs a head the ESP holds still, the same rule the service enforces.
+  const reported = status.report;
+  const headStill = Boolean(status.online && reported && reported.mode === "home" && reported.drv
+    && reported.sw === 0 && status.settings.swing === 0);
+  el("fanZero").disabled = !headStill;
+  el("fanZero").title = headStill
+    ? "Turn the direction slider until the head points straight ahead, then press this"
+    : "Set swing to 0 (with the fan's panel off) to use this";
+  for (const [name, slider] of Object.entries(fanSliders)) {
+    if (fanDragging !== name && fanSendTimer === null) slider.value = status.settings[name];
+  }
+  showFanValues();
+  const report = status.report;
+  const parts = [];
+  if (!report) parts.push("the fan has not reported yet");
+  else if (!status.online) parts.push(`offline \u00b7 last heard ${Math.round(status.age_seconds)} s ago`);
+  if (report && !report.cal) parts.push("not calibrated: the ESP does not know where the head is");
+  else if (status.angle !== null) parts.push(`head at ${signedDegrees(status.angle)}`);
+  if (report && report.mode === "panel") parts.push("controlled by the fan's panel \u2014 switch it off to control it from here");
+  else if (report && report.mode === "parking") parts.push("panel pressed: centring the head before handing over\u2026");
+  else if (report && report.cal && !report.drv) parts.push("the fan's own board is driving");
+  note.textContent = parts.join(" \u00b7 ");
+  note.className = "cleaner-note" + (!status.online || (report && !report.cal) ? " alert" : "");
+}
+
+// A 502 is nginx answering for a service that is restarting (a few seconds after a deploy
+// while it loads its history); it clears by itself, so it says so rather than alarm.
+async function refreshFan() {
+  let response;
+  try {
+    response = await fetch(FAN);
+  } catch (error) {
+    showFanProblem("no connection to Home Assistant: " + error.message);
+    return;
+  }
+  if (!response.ok) {
+    showFanProblem(response.status === 502 || response.status === 503
+      ? "Home Assistant is restarting\u2026" : `Home Assistant answered HTTP ${response.status}`);
+    return;
+  }
+  renderFan(await response.json());
+}
+
+async function sendFan() {
+  fanSendTimer = null;
+  if (fanSliders.power.disabled) return;
+  const settings = {};
+  for (const [name, slider] of Object.entries(fanSliders)) settings[name] = Number(slider.value);
+  try {
+    const response = await fetch(FAN, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(settings) });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      // Refused (the panel took over, say): the note says why until the next refresh.
+      showFanProblem("not changed: " + (answer.error || `HTTP ${response.status}`));
+      return;
+    }
+    renderFan(answer);
+  } catch (error) {
+    showFanProblem("no connection to Home Assistant: " + error.message);
+  }
+}
+
+el("fanZero").addEventListener("click", async () => {
+  if (!confirm("Make the head's current position the centre (0\u00b0)?")) return;
+  try {
+    const response = await fetch(FAN + "/zero", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: "{}" });
+    const status = await response.json();
+    if (!response.ok) throw new Error(status.error);
+    renderFan(status);
+  } catch (error) {
+    el("fanNote").textContent = "could not set the centre: " + error.message;
+    el("fanNote").className = "cleaner-note alert";
+  }
+});
+
+for (const [name, slider] of Object.entries(fanSliders)) {
+  slider.addEventListener("pointerdown", () => { fanDragging = name; });
+  slider.addEventListener("pointerup", () => { fanDragging = null; });
+  slider.addEventListener("input", () => {
+    showFanValues();
+    clearTimeout(fanSendTimer);
+    fanSendTimer = setTimeout(sendFan, FAN_SEND_DELAY_MS);
+  });
+}
+refreshFan();
+setInterval(refreshFan, FAN_REFRESH_MS);
+setTimeout(refreshClientLinks, 1000);
+setInterval(refreshClientLinks, CLIENT_LINK_REFRESH_MS);
 
 renderRanges();
 attachHover();

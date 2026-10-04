@@ -29,6 +29,10 @@ like the nginx route:
     GET  /tablet                                        charger status   -> 200 JSON
     POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool}  -> 202 JSON
     GET  /cleaner                                       air cleaner state -> 200 JSON
+    POST /fan {"power": 0-22, "swing": 0-120, "offset": -60-60}  fan settings -> 200 JSON
+    GET  /fan                                           fan settings + report -> 200 JSON
+    POST /fan/report  (the fan's ESP, once a second)    stores position -> 200 settings
+    POST /fan/zero    the head's current position becomes the centre    -> 200 JSON
     GET  /health                                         counts and span -> 200 JSON
     GET  /                                               the page        -> 200 HTML
 
@@ -42,6 +46,7 @@ no history beats refusing to serve.
 Configuration: HA_UPSTREAM, HA_WEB_DIR, HA_DATA_DIR, HA_PORT, HA_PATH_PREFIX,
 HA_SENSOR_MAC, HA_HISTORY_SECONDS, HA_MAX_READINGS, HA_POLL_WAIT_SECONDS,
 HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NODE.
+(The fan keeps its state in HA_DATA_DIR/fan.json.)
 """
 
 import json
@@ -118,8 +123,14 @@ LINK_QUALITY_BANDS = (
     (0.0, 0, "bad"),
 )
 LINK_QUALITY_UNKNOWN = "unknown"
+LINK_QUALITY_OFFLINE = "offline"
 FIRST_ATTEMPT = 1
 RATIO_DECIMALS = 3
+# A node silent for longer than this many of its own frame intervals is offline. Below it,
+# each interval that passed without a frame already counts as a missed one.
+LINK_OFFLINE_PERIODS = 3
+# One interval of slack before silence counts as loss, so a frame merely due is not missed.
+LINK_SILENCE_GRACE_PERIODS = 1.5
 PERCENT = 100.0
 
 # Plantower PMS: rated 0-500 ug/m3 effective, 999 reported maximum. Anything outside is
@@ -177,6 +188,23 @@ CLEANER_TICK_SECONDS = 1
 # The node sends a heartbeat every 10 s; three missed is offline.
 CLEANER_STALE_SECONDS = 35
 MILLISECONDS = 1000
+
+# --- oscillating fan -----------------------------------------------------------------------
+# An ESP32-C3 on WiFi drives the fan's oscillation stepper itself and its speed over the fan
+# board's UART. It has no position sensor, so it counts steps from a calibrated centre and
+# posts the count here once a second; after a power cut it fetches the count back and carries
+# on. The offset is where the sweep is centred, -60..60 with 0 at the mechanical centre: the
+# travel the fan's own 120 deg setting covers. The ESP's position is in half-steps from it.
+FAN_STATE_FILENAME = "fan.json"
+FAN_POWER_MAX = 22
+FAN_TRAVEL_DEGREES = 120
+FAN_OFFSET_LIMIT = FAN_TRAVEL_DEGREES // 2
+FAN_HALF_STEPS_PER_DEGREE = 38.4
+FAN_DEFAULT_SETTINGS = {"power": 0, "swing": 30, "offset": 0}
+# The ESP reports every second; a few missed is offline.
+FAN_STALE_SECONDS = 5
+# Reported while the fan's own panel is on; the page is read-only then.
+FAN_PANEL_MODES = ("panel", "parking")
 
 JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 STATIC_CONTENT_TYPES = {
@@ -326,6 +354,93 @@ def quality_band(rate):
         if rate >= threshold:
             return bars, label
     return 0, LINK_QUALITY_BANDS[-1][2]
+
+
+def frame_period(records):
+    """A node's interval between frames: the median spacing per sequence step."""
+    spacings = []
+    ordered = sorted(records, key=lambda record: record["ts"])
+    for earlier, later in zip(ordered, ordered[1:]):
+        step = (later.get("seq") or 0) - (earlier.get("seq") or 0)
+        if step > 0 and later["ts"] > earlier["ts"]:
+            spacings.append((later["ts"] - earlier["ts"]) / step)
+    if not spacings:
+        return None
+    spacings.sort()
+    return spacings[len(spacings) // 2]
+
+
+def silent_frames(selected, now):
+    """Frames each node should have sent since its last one arrived, and whether it is off.
+
+    Sequence gaps only reveal loss once a later frame arrives, so a node that went quiet
+    would keep its last score until its frames aged out of the window. Silence is loss
+    too: every interval past the last frame counts as a frame that never made it.
+    """
+    by_source = {}
+    for record in selected:
+        by_source.setdefault(record.get("src"), []).append(record)
+    missing = 0
+    offline = False
+    silent_seconds = 0.0
+    for records in by_source.values():
+        period = frame_period(records)
+        silence = now - max(record["ts"] for record in records)
+        silent_seconds = max(silent_seconds, silence)
+        if period is None:
+            continue
+        missing += max(0, int(silence / period - LINK_SILENCE_GRACE_PERIODS) + 1) \
+            if silence > LINK_SILENCE_GRACE_PERIODS * period else 0
+        offline = offline or silence > LINK_OFFLINE_PERIODS * period
+    return missing, offline, silent_seconds
+
+
+def summarise_link(selected, window_seconds):
+    """Link quality from records carrying seq, a_last and copies -- see link_quality."""
+    if not selected:
+        return {"window_seconds": window_seconds, "readings": 0, "bars": None,
+                "quality": LINK_QUALITY_UNKNOWN}
+    silent_missing, offline, silent_seconds = silent_frames(selected, time.time())
+    readings = len(selected)
+    attempts = sum(reading["a_last"] for reading in selected)
+    arrived = sum(reading.get("copies", 1) for reading in selected)
+    clean = sum(1 for reading in selected if reading["a_last"] == FIRST_ATTEMPT)
+    # Readings the node produced, including the ones no copy of which ever arrived.
+    expected = sum(step for _, step in per_source_walk(selected)) + silent_missing
+    missed = max(0, expected - readings)
+    # Sent and never seen here.
+    outbound_lost = max(0, attempts - arrived)
+    # Arrived, but did not stop the node retrying, so their acknowledgement was lost.
+    unacknowledged = max(0, arrived - readings)
+    clean_rate = clean / readings
+    score = quality_score(readings, expected, attempts)
+    bars, quality = quality_band(score)
+    if offline:
+        bars, quality = 0, LINK_QUALITY_OFFLINE
+    return {
+        "window_seconds": window_seconds,
+        "offline": offline,
+        "silent_seconds": round(silent_seconds, 1),
+        "readings": readings,
+        "expected": expected,
+        "missed": missed,
+        "delivery_rate": round(readings / expected, RATIO_DECIMALS) if expected else 0.0,
+        "efficiency": round(readings / attempts, RATIO_DECIMALS) if attempts else 0.0,
+        "quality_score": round(score, RATIO_DECIMALS),
+        "quality_percent": round(score * PERCENT, 1),
+        "attempts": attempts,
+        "arrived": arrived,
+        "first_try": clean,
+        "first_try_rate": round(clean_rate, RATIO_DECIMALS),
+        "attempts_per_reading": round(attempts / readings, RATIO_DECIMALS),
+        "copies_per_reading": round(arrived / readings, RATIO_DECIMALS),
+        "outbound_lost": outbound_lost,
+        "outbound_loss_rate": round(outbound_lost / attempts, RATIO_DECIMALS),
+        "unacknowledged": unacknowledged,
+        "ack_loss_rate": round(unacknowledged / arrived, RATIO_DECIMALS),
+        "bars": bars,
+        "quality": quality,
+    }
 
 
 def readings_in(payload):
@@ -659,45 +774,7 @@ class ReadingStore:
                         if reading["ts"] >= start
                         and "a_last" in reading
                         and (source is None or reading.get("src") == source)]
-        if not selected:
-            return {"window_seconds": window_seconds, "readings": 0, "bars": None,
-                    "quality": LINK_QUALITY_UNKNOWN}
-        readings = len(selected)
-        attempts = sum(reading["a_last"] for reading in selected)
-        arrived = sum(reading.get("copies", 1) for reading in selected)
-        clean = sum(1 for reading in selected if reading["a_last"] == FIRST_ATTEMPT)
-        # Readings the node produced, including the ones no copy of which ever arrived.
-        expected = sum(step for _, step in per_source_walk(selected))
-        missed = max(0, expected - readings)
-        # Sent and never seen here.
-        outbound_lost = max(0, attempts - arrived)
-        # Arrived, but did not stop the node retrying, so their acknowledgement was lost.
-        unacknowledged = max(0, arrived - readings)
-        clean_rate = clean / readings
-        score = quality_score(readings, expected, attempts)
-        bars, quality = quality_band(score)
-        return {
-            "window_seconds": window_seconds,
-            "readings": readings,
-            "expected": expected,
-            "missed": missed,
-            "delivery_rate": round(readings / expected, RATIO_DECIMALS) if expected else 0.0,
-            "efficiency": round(readings / attempts, RATIO_DECIMALS) if attempts else 0.0,
-            "quality_score": round(score, RATIO_DECIMALS),
-            "quality_percent": round(score * PERCENT, 1),
-            "attempts": attempts,
-            "arrived": arrived,
-            "first_try": clean,
-            "first_try_rate": round(clean_rate, RATIO_DECIMALS),
-            "attempts_per_reading": round(attempts / readings, RATIO_DECIMALS),
-            "copies_per_reading": round(arrived / readings, RATIO_DECIMALS),
-            "outbound_lost": outbound_lost,
-            "outbound_loss_rate": round(outbound_lost / attempts, RATIO_DECIMALS),
-            "unacknowledged": unacknowledged,
-            "ack_loss_rate": round(unacknowledged / arrived, RATIO_DECIMALS),
-            "bars": bars,
-            "quality": quality,
-        }
+        return summarise_link(selected, window_seconds)
 
     def add_tablet(self, level_percent, charging):
         """One battery report from the kiosk tablet, kept alongside the node readings."""
@@ -852,6 +929,58 @@ class ReadingStore:
                  "max": rounded(bucket["max"], decimals),
                  "n": bucket["n"]}
                 for slot, bucket in sorted(buckets.items())]
+
+
+class LinkTracker:
+    """Link records for nodes whose frames are not readings, such as the air cleaner.
+
+    Their frames carry the same seq and attempt numbers as the sensors', so the same
+    summary applies; they just are not worth keeping a day of in the reading store. Only
+    the link fields are kept, merged per seq exactly as the store merges retransmissions.
+    """
+
+    def __init__(self, keep_seconds):
+        self.keep_seconds = keep_seconds
+        self.lock = threading.Lock()
+        self.records = []
+
+    def observe(self, packet):
+        if not isinstance(packet, dict) or reading_from_packet(packet) is not None:
+            return
+        payload = packet.get("json")
+        source = packet.get("src")
+        timestamp = packet.get("ts")
+        if not isinstance(payload, dict) or not isinstance(source, str) \
+                or not isinstance(timestamp, (int, float)):
+            return
+        sequence = payload.get("seq")
+        attempt = payload.get("a")
+        if not isinstance(sequence, int) or not isinstance(attempt, int) \
+                or attempt < FIRST_ATTEMPT:
+            return
+        with self.lock:
+            for existing in reversed(self.records[-MAX_DUPLICATE_LOOKBACK:]):
+                if existing["seq"] == sequence and existing["src"] == source:
+                    existing["copies"] += 1
+                    existing["a_first"] = min(existing["a_first"], attempt)
+                    existing["a_last"] = max(existing["a_last"], attempt)
+                    return
+            self.records.append({"ts": float(timestamp), "src": source, "seq": sequence,
+                                 "a_first": attempt, "a_last": attempt, "copies": 1})
+            horizon = time.time() - self.keep_seconds
+            while self.records and self.records[0]["ts"] < horizon:
+                self.records.pop(0)
+
+    def has(self, source):
+        with self.lock:
+            return any(record["src"] == source for record in self.records)
+
+    def link_quality(self, window_seconds, source):
+        start = time.time() - window_seconds
+        with self.lock:
+            selected = [dict(record) for record in self.records
+                        if record["ts"] >= start and record["src"] == source]
+        return summarise_link(selected, window_seconds)
 
 
 class Collector(threading.Thread):
@@ -1241,6 +1370,171 @@ class CleanerController(threading.Thread):
             }
 
 
+def clamp_fan_offset(swing, offset):
+    """Keeps the whole sweep inside the travel: a 30 deg sweep cannot be centred at 60."""
+    half = -(-swing // 2)       # rounded up, so an odd sweep never pokes half a degree out
+    limit = FAN_OFFSET_LIMIT - half
+    return min(max(offset, -limit), limit)
+
+
+class FanController:
+    """Holds what the page asked of the fan, and the last position the fan reported.
+
+    Both are written to disk on every change, because the position is the whole point: a
+    fan that lost power must find out where its head stopped, and this file is the only
+    place that knows. The ESP only claims a position once it is calibrated ("cal"), so an
+    ESP that booted lost cannot overwrite the last good count with its own zero.
+
+    The fan's own panel has priority. While it is on, each change bumps the ESP's "pc"
+    counter and its power and swing are adopted here so the page follows it, and the page
+    cannot change anything. "rev" counts only changes made on the page, which is how the
+    ESP tells a real change from the page echoing what the panel set.
+    """
+
+    def __init__(self, data_dir):
+        self.path = os.path.join(data_dir, FAN_STATE_FILENAME)
+        self.lock = threading.Lock()
+        self.settings = dict(FAN_DEFAULT_SETTINGS)
+        self.position = None
+        self.report = None
+        self.report_at = None
+        # Reports received, and the ESP's own sent counter ("tx") when counting began. Both
+        # restart together -- when the ESP reboots or this service does -- so the difference
+        # is what the link lost, not what was sent while nobody was counting.
+        self.received = 0
+        self.tx_baseline = 0
+        self.rev = 0
+        # Bumped by "set as centre"; the ESP zeroes its count when it sees it move.
+        self.zero = 0
+        self.panel_change = 0
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path) as handle:
+                document = json.load(handle)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            log("fan state unreadable, starting from defaults: %s" % error)
+            return
+        self.settings.update({key: document["settings"][key] for key in FAN_DEFAULT_SETTINGS
+                              if key in document.get("settings", {})})
+        self.position = document.get("position")
+        if isinstance(document.get("rev"), int):
+            self.rev = document["rev"]
+        if isinstance(document.get("zero"), int):
+            self.zero = document["zero"]
+
+    def _save(self):
+        temporary = self.path + ".tmp"
+        try:
+            with open(temporary, "w") as handle:
+                json.dump({"settings": self.settings, "position": self.position,
+                           "rev": self.rev, "zero": self.zero}, handle)
+            # Renamed into place, so a crash mid-write never leaves half a position.
+            os.replace(temporary, self.path)
+        except OSError as error:
+            log("fan state not saved: %s" % error)
+
+    def panel_in_control(self):
+        with self.lock:
+            fresh = self.report_at is not None and time.time() - self.report_at <= FAN_STALE_SECONDS
+            return fresh and (self.report or {}).get("mode") in FAN_PANEL_MODES
+
+    def update_settings(self, power=None, swing=None, offset=None):
+        with self.lock:
+            if power is not None:
+                self.settings["power"] = power
+            if swing is not None:
+                self.settings["swing"] = swing
+            if offset is not None:
+                self.settings["offset"] = offset
+            self.settings["offset"] = clamp_fan_offset(self.settings["swing"],
+                                                       self.settings["offset"])
+            self.rev += 1
+            self._save()
+
+    def head_is_still(self):
+        """Zeroing only means something for a head the ESP holds still: swing 0, its control."""
+        with self.lock:
+            fresh = self.report_at is not None and time.time() - self.report_at <= FAN_STALE_SECONDS
+            report = self.report or {}
+            return fresh and report.get("mode") == "home" and report.get("drv") \
+                and report.get("sw") == 0 and self.settings["swing"] == 0
+
+    def set_centre_here(self):
+        """The head stays put: its position becomes 0 and so does the offset holding it there."""
+        with self.lock:
+            self.zero += 1
+            self.settings["offset"] = 0
+            self.rev += 1
+            self._save()
+
+    def _adopt_panel(self, report):
+        """Takes the panel's power and swing when the ESP reports a new panel change."""
+        change = report.get("pc")
+        if not isinstance(change, int) or change <= self.panel_change:
+            return
+        self.panel_change = change
+        if isinstance(report.get("pw"), int) and 0 <= report["pw"] <= FAN_POWER_MAX:
+            self.settings["power"] = report["pw"]
+        if isinstance(report.get("sw"), int) and 0 <= report["sw"] <= FAN_TRAVEL_DEGREES:
+            self.settings["swing"] = report["sw"]
+        self.settings["offset"] = clamp_fan_offset(self.settings["swing"],
+                                                   self.settings["offset"])
+        self._save()
+
+    def record_report(self, report):
+        """Stores what the ESP said and returns what it should do, plus where it was."""
+        with self.lock:
+            # Taken before this report replaces it, so a booting ESP gets the last count.
+            stored_position = dict(self.position) if self.position is not None else None
+            previous_uptime = (self.report or {}).get("up")
+            rebooted = not isinstance(previous_uptime, int) or not isinstance(report.get("up"), int) \
+                or report["up"] < previous_uptime
+            if rebooted:
+                # The ESP counts panel changes from zero again after a boot.
+                self.panel_change = 0
+                self.received = 1
+                tx = report.get("tx")
+                self.tx_baseline = tx - 1 if isinstance(tx, int) and tx > 0 else 0
+            else:
+                self.received += 1
+            self.report = report
+            self.report_at = time.time()
+            self._adopt_panel(report)
+            answer = dict(self.settings, rev=self.rev, zero=self.zero)
+            if stored_position is not None:
+                answer.update(stored_position)
+            if report.get("cal") and isinstance(report.get("pos"), int) \
+                    and isinstance(report.get("ph"), int):
+                self.position = {"pos": report["pos"], "ph": report["ph"]}
+                self._save()
+            return answer
+
+    def status(self):
+        with self.lock:
+            age = round(time.time() - self.report_at, 1) if self.report_at else None
+            report = dict(self.report) if self.report else None
+            angle = None
+            if report and report.get("cal") and isinstance(report.get("pos"), int):
+                angle = round(report["pos"] / FAN_HALF_STEPS_PER_DEGREE, 1)
+            return {
+                "settings": dict(self.settings),
+                "rev": self.rev,
+                "report": report,
+                "angle": angle,
+                "stored_position": dict(self.position) if self.position else None,
+                "online": age is not None and age <= FAN_STALE_SECONDS,
+                "age_seconds": age,
+                "received": self.received,
+                "sent": report["tx"] - self.tx_baseline
+                if report and isinstance(report.get("tx"), int) else None,
+                "limits": {"power": FAN_POWER_MAX, "travel": FAN_TRAVEL_DEGREES},
+            }
+
+
 class HomeAssistantHandler(BaseHTTPRequestHandler):
     """Serves the page from disk and the history from memory.
 
@@ -1253,6 +1547,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
     collector = None
     charger = None
     cleaner = None
+    links = None
+    fan = None
     web_dir = DEFAULT_WEB_DIR
     path_prefix = DEFAULT_PATH_PREFIX
     started_at = time.time()
@@ -1274,12 +1570,14 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self.charger.status())
         if route == "/cleaner":
             return self._send_json(200, self.cleaner.status())
+        if route == "/fan":
+            return self._send_json(200, self.fan.status())
         return self._send_static(route)
 
     def do_POST(self):
         route = self._strip_prefix(urllib.parse.urlsplit(self.path).path)
-        if route not in ("/tablet", "/cleaner"):
-            return self._send_json(405, {"error": "POST only on /tablet and /cleaner"})
+        if route not in ("/tablet", "/cleaner", "/fan", "/fan/report", "/fan/zero"):
+            return self._send_json(405, {"error": "POST only on /tablet, /cleaner and /fan"})
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > MAX_POST_BYTES:
             return self._send_json(400, {"error": "expected a small JSON body"})
@@ -1289,6 +1587,18 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": "body is not JSON"})
         if route == "/cleaner":
             return self._post_cleaner(body)
+        if route == "/fan":
+            return self._post_fan(body)
+        if route == "/fan/zero":
+            if not self.fan.head_is_still():
+                return self._send_json(409, {"error": "the head must be still: swing 0, "
+                                                      "with the fan's panel off"})
+            self.fan.set_centre_here()
+            return self._send_json(200, self.fan.status())
+        if route == "/fan/report":
+            if not isinstance(body, dict):
+                return self._send_json(400, {"error": "expected a JSON object"})
+            return self._send_json(200, self.fan.record_report(body))
         level = body.get("level") if isinstance(body, dict) else None
         if not isinstance(level, (int, float)) or isinstance(level, bool) \
                 or not 0 <= level <= PERCENT_SCALE:
@@ -1314,6 +1624,29 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
         self.cleaner.command(fan, mute)
         # Accepted, not done: the node confirms in its next frame, a few seconds away.
         self._send_json(202, self.cleaner.status())
+
+    def _post_fan(self, body):
+        if not isinstance(body, dict):
+            return self._send_json(400, {"error": "expected a JSON object"})
+        limits = {"power": (0, FAN_POWER_MAX), "swing": (0, FAN_TRAVEL_DEGREES),
+                  "offset": (-FAN_OFFSET_LIMIT, FAN_OFFSET_LIMIT)}
+        values = {}
+        for name, (minimum, maximum) in limits.items():
+            value = body.get(name)
+            if value is None:
+                continue
+            if not isinstance(value, int) or isinstance(value, bool) \
+                    or not minimum <= value <= maximum:
+                return self._send_json(400, {"error": "%s must be a whole number, %d to %d"
+                                                      % (name, minimum, maximum)})
+            values[name] = value
+        if not values:
+            return self._send_json(400, {"error": "nothing to do: give power, swing or offset"})
+        if self.fan.panel_in_control():
+            return self._send_json(409, {"error": "the fan's own panel is in control; "
+                                                  "switch it off to control the fan from here"})
+        self.fan.update_settings(**values)
+        self._send_json(200, self.fan.status())
 
     def _strip_prefix(self, path):
         if self.path_prefix and path.startswith(self.path_prefix):
@@ -1343,8 +1676,12 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
                                           self.store.history_seconds)
         if error:
             return self._send_json(400, {"error": error})
-        self._send_json(200, self.store.link_quality(
-            window or DEFAULT_LINK_WINDOW_SECONDS, self._first(params, "src")))
+        window = window or DEFAULT_LINK_WINDOW_SECONDS
+        source = self._first(params, "src")
+        # Nodes that send no readings are only known to the tracker.
+        if source is not None and self.links.has(source):
+            return self._send_json(200, self.links.link_quality(window, source))
+        self._send_json(200, self.store.link_quality(window, source))
 
     def _send_static(self, route):
         if route.endswith("/"):
@@ -1435,7 +1772,13 @@ def main():
                           env_text("HA_SENSOR_MAC", ""))
     cleaner = CleanerController(env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
                                 env_text("HA_CLEANER_NODE", DEFAULT_CLEANER_NODE))
-    collector.observer = cleaner.observe
+    links = LinkTracker(SECONDS_PER_HOUR)
+
+    def observe(packet):
+        cleaner.observe(packet)
+        links.observe(packet)
+
+    collector.observer = observe
     collector.start()
     cleaner.start()
     charger = ChargerController(store, env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
@@ -1446,6 +1789,8 @@ def main():
     HomeAssistantHandler.collector = collector
     HomeAssistantHandler.charger = charger
     HomeAssistantHandler.cleaner = cleaner
+    HomeAssistantHandler.links = links
+    HomeAssistantHandler.fan = FanController(data_dir)
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)
     HomeAssistantHandler.path_prefix = env_text("HA_PATH_PREFIX", DEFAULT_PATH_PREFIX)
     HomeAssistantHandler.started_at = time.time()
