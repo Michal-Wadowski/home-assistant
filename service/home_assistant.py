@@ -21,8 +21,14 @@ kilobytes for the same picture.
 Endpoints -- each also answers under /home-assistant, so the host port debugs exactly
 like the nginx route:
 
-    GET  /history[?hours=<h>][&bucket=<s>][&src=<mac>]   bucketed series  -> 200 JSON
+    GET  /history[?hours=<h>][&bucket=<s>][&src=<mac>][&link_src=<mac>]
+                                                          bucketed series  -> 200 JSON
     GET  /link[?window=<s>][&src=<mac>]                 link quality     -> 200 JSON
+    GET  /dust/latest[?src=<mac>]                       newest dust, calibrated -> 200
+    POST /tablet  {"level": 0-100, "charging": bool}    tablet battery   -> 200 JSON
+    GET  /tablet                                        charger status   -> 200 JSON
+    POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool}  -> 202 JSON
+    GET  /cleaner                                       air cleaner state -> 200 JSON
     GET  /health                                         counts and span -> 200 JSON
     GET  /                                               the page        -> 200 HTML
 
@@ -35,7 +41,7 @@ no history beats refusing to serve.
 
 Configuration: HA_UPSTREAM, HA_WEB_DIR, HA_DATA_DIR, HA_PORT, HA_PATH_PREFIX,
 HA_SENSOR_MAC, HA_HISTORY_SECONDS, HA_MAX_READINGS, HA_POLL_WAIT_SECONDS,
-HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE.
+HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NODE.
 """
 
 import json
@@ -116,6 +122,62 @@ FIRST_ATTEMPT = 1
 RATIO_DECIMALS = 3
 PERCENT = 100.0
 
+# Plantower PMS: rated 0-500 ug/m3 effective, 999 reported maximum. Anything outside is
+# not a reading.
+PM_MAX_UG = 1000
+PM_CHANNELS = ("pm1", "pm25", "pm10")
+DECIMALS_DUST = 1
+# Server-side correction, in ug/m3, on top of whatever the node already applied (it sends
+# raw minus 6 on every channel). Applied when data is SERVED, not when it is stored: the
+# stored history stays exactly as the node sent it, so the whole chart is corrected the same
+# way and changing these needs a restart rather than a rewrite of the day's readings.
+PM_OFFSET_UG = {"pm1": 0.0, "pm25": -2.0, "pm10": -5.0}
+
+# --- tablet charger ----------------------------------------------------------------------
+# The kiosk tablet reports its own battery; the charger is switched through a GPIO on the
+# dust node, so the battery stays between these two levels instead of sitting at 100%,
+# which is what shortens a Li-ion's life on a device that is plugged in all day.
+DEFAULT_CHARGER_NODE = "84:f3:eb:da:f4:8e"
+CHARGE_START_PERCENT = 50            # at or below: charger on
+CHARGE_STOP_PERCENT = 70             # at or above: charger off; between the two: no change
+# No report for this long and the controller stops trusting the last level and switches
+# the charger on. Charging to 100% is harmless; a tablet that dies because a report went
+# missing is not. The node has its own, longer failsafe for when this service is down.
+TABLET_STALE_SECONDS = 15 * 60
+# How often the current decision is re-sent even when nothing changed. The node releases the
+# pin (charging) if an "off" is not refreshed within 30 min, so this has to be well inside it.
+CHARGER_REFRESH_SECONDS = 5 * 60
+# A command still undelivered after this is stale; a newer one will follow.
+CHARGER_COMMAND_TTL_SECONDS = 120
+CHARGER_ON = "on"
+CHARGER_OFF = "off"
+MAX_POST_BYTES = 4096
+PERCENT_SCALE = 100.0
+# Tablet reports are stored as readings under this source name rather than a MAC.
+TABLET_SOURCE = "tablet"
+CHARGER_TICK_SECONDS = 30
+# How long after a send the node's frames may still show the old pin state before that
+# counts as a disagreement: relay (~2 s) plus a node cycle (10 s), with margin.
+CHARGER_CONFIRM_SECONDS = 20
+
+# --- air cleaner -------------------------------------------------------------------------
+# The ESP32-C3 wired in parallel with the cleaner's own board. Unlike the charger, the node is
+# the authority on its state: it may refuse a speed (the panel is running one) or drop it (the
+# panel took over), so nothing here re-asserts a decision on a timer. A command is re-sent
+# only until a frame echoes its id, then left alone.
+DEFAULT_CLEANER_NODE = "90:da:72:87:58:80"
+CLEANER_FAN_LEVELS = ("off", "low", "med", "high")
+# The gateway polls every 2 s and the node answers a command with a frame at once, so an
+# echo normally arrives in 3-5 s. Re-sent at this interval until it does.
+CLEANER_RESEND_SECONDS = 6
+# Given up after this; the page shows the command as undelivered.
+CLEANER_COMMAND_GIVE_UP_SECONDS = 45
+CLEANER_COMMAND_TTL_SECONDS = 10
+CLEANER_TICK_SECONDS = 1
+# The node sends a heartbeat every 10 s; three missed is offline.
+CLEANER_STALE_SECONDS = 35
+MILLISECONDS = 1000
+
 JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 STATIC_CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -189,6 +251,41 @@ def delivery_walk(readings):
         if sequence is not None:
             previous = sequence
         yield reading, step
+
+
+def per_source_walk(readings):
+    """delivery_walk, run separately for each node.
+
+    Sequence numbers are per node. Walked together, two nodes' counters interleave and
+    every step between them reads as a reset or a gap -- so the temperature node's link
+    quality would be scored against the dust node's numbering. Grouped first, each walk
+    sees only its own node's sequence.
+    """
+    by_source = {}
+    for reading in readings:
+        by_source.setdefault(reading.get("src"), []).append(reading)
+    for group in by_source.values():
+        yield from delivery_walk(group)
+
+
+def calibrate_pm(channel, value):
+    """One PM channel with the server-side offset applied, floored at zero.
+
+    A negative concentration is the offset overshooting clean air, not a measurement.
+    """
+    return max(0.0, value + PM_OFFSET_UG.get(channel, 0.0))
+
+
+def dust_in(payload):
+    """{"pm1", "pm25", "pm10"} in ug/m3 from a dust frame's "pm" list, or None."""
+    if not isinstance(payload, dict):
+        return None
+    values = payload.get("pm")
+    if not isinstance(values, list) or len(values) != len(PM_CHANNELS):
+        return None
+    if not all(isinstance(value, (int, float)) and 0 <= value <= PM_MAX_UG for value in values):
+        return None
+    return {name: float(value) for name, value in zip(PM_CHANNELS, values)}
 
 
 def quality_score(received, expected, attempts):
@@ -290,9 +387,18 @@ def reading_from_packet(packet):
         temperatures[identifier] = float(sensor["t"])
     volts = payload.get("v") if isinstance(payload, dict) else None
     volts = float(volts) if plausible_volts(volts) else None
-    if not temperatures and volts is None:
+    dust = dust_in(payload)
+    # "chg": 1 when the dust node is holding the charger pin HIGH (cut off), 0 when floating.
+    charger_cut = payload.get("chg") if isinstance(payload, dict) else None
+    if charger_cut not in (0, 1):
+        charger_cut = None
+    if not temperatures and volts is None and dust is None and charger_cut is None:
         return None
     reading = {"ts": float(timestamp), "t": temperatures, "copies": 1}
+    if dust is not None:
+        reading["pm"] = dust
+    if charger_cut is not None:
+        reading["chg"] = charger_cut
     if isinstance(payload, dict):
         if isinstance(payload.get("seq"), int):
             reading["seq"] = payload["seq"]
@@ -561,7 +667,7 @@ class ReadingStore:
         arrived = sum(reading.get("copies", 1) for reading in selected)
         clean = sum(1 for reading in selected if reading["a_last"] == FIRST_ATTEMPT)
         # Readings the node produced, including the ones no copy of which ever arrived.
-        expected = sum(step for _, step in delivery_walk(selected))
+        expected = sum(step for _, step in per_source_walk(selected))
         missed = max(0, expected - readings)
         # Sent and never seen here.
         outbound_lost = max(0, attempts - arrived)
@@ -593,7 +699,45 @@ class ReadingStore:
             "quality": quality,
         }
 
-    def series(self, window_seconds, bucket_seconds, source=None):
+    def add_tablet(self, level_percent, charging):
+        """One battery report from the kiosk tablet, kept alongside the node readings."""
+        reading = {"ts": time.time(), "t": {}, "src": TABLET_SOURCE, "copies": 1,
+                   "tb": round(level_percent / PERCENT_SCALE, RATIO_DECIMALS)}
+        if charging is not None:
+            reading["tc"] = bool(charging)
+        self.append(reading)
+
+    def latest_tablet(self):
+        """(ts, level percent, charging or None) of the newest tablet report, or None."""
+        with self.lock:
+            for reading in reversed(self.readings):
+                if reading.get("src") == TABLET_SOURCE and "tb" in reading:
+                    return reading["ts"], reading["tb"] * PERCENT_SCALE, reading.get("tc")
+        return None
+
+    def latest_charger_pin(self, node):
+        """(ts, 1 if the node reports the pin HIGH/cut, 0 if floating) or None."""
+        with self.lock:
+            for reading in reversed(self.readings):
+                if reading.get("src") == node and "chg" in reading:
+                    return reading["ts"], reading["chg"]
+        return None
+
+    def latest_dust(self, source=None):
+        """The newest dust reading, calibrated, or None if there is none yet."""
+        with self.lock:
+            for reading in reversed(self.readings):
+                if "pm" in reading and (source is None or reading.get("src") == source):
+                    return {
+                        "ts": reading["ts"],
+                        "src": reading.get("src"),
+                        "pm": {channel: round(calibrate_pm(channel, value), DECIMALS_DUST)
+                               for channel, value in reading["pm"].items()},
+                        "offsets": PM_OFFSET_UG,
+                    }
+        return None
+
+    def series(self, window_seconds, bucket_seconds, source=None, link_source=None):
         """Bucketed mean/min/max per sensor, plus battery, over the last window.
 
         A bucket with no readings is simply absent rather than being emitted empty, so
@@ -609,12 +753,22 @@ class ReadingStore:
                         and (source is None or reading.get("src") == source)]
         sensors = {}
         battery = {}
+        dust = {}
+        tablet = {}
         link = {}
-        # Walked in order so a sequence gap is attributed to the bucket that noticed it.
-        for reading, expected_step in delivery_walk(selected):
+        # Walked in order, per node, so a sequence gap is attributed to the bucket that
+        # noticed it. The link curve describes one node -- link_source -- because a single
+        # score over two radios in different places would describe neither.
+        for reading, expected_step in per_source_walk(selected):
             slot = int(reading["ts"] // bucket_seconds) * bucket_seconds
-            if "a_last" in reading:
+            if "a_last" in reading and (link_source is None
+                                        or reading.get("src") == link_source):
                 self._accumulate_link(link, slot, reading, expected_step)
+            if "tb" in reading:
+                self._accumulate(tablet, slot, reading["tb"])
+            for channel, value in reading.get("pm", {}).items():
+                self._accumulate(dust.setdefault(channel, {}), slot,
+                                 calibrate_pm(channel, value))
             for identifier, celsius in reading.get("t", {}).items():
                 self._accumulate(sensors.setdefault(identifier, {}), slot, celsius)
             if "v" in reading:
@@ -630,6 +784,10 @@ class ReadingStore:
             "sensors": {identifier: self._finish(buckets, DECIMALS_CELSIUS)
                         for identifier, buckets in sorted(sensors.items())},
             "battery": self._finish(battery, DECIMALS_VOLTS),
+            "dust": {channel: self._finish(buckets, DECIMALS_DUST)
+                     for channel, buckets in sorted(dust.items())},
+            # Fraction 0..1, so it shares the percent axis with link quality.
+            "tablet": self._finish(tablet, RATIO_DECIMALS),
             "link": self._finish_link(link),
         }
 
@@ -716,6 +874,9 @@ class Collector(threading.Thread):
         self.failures = 0
         self.last_error = None
         self.last_success_at = None
+        # Called with every packet, measurement or not, so a node that reports state rather
+        # than readings -- the air cleaner -- is seen too.
+        self.observer = None
 
     def _fetch(self, wait_seconds):
         query = {"since": self.cursor, "limit": UPSTREAM_PAGE_LIMIT}
@@ -739,6 +900,8 @@ class Collector(threading.Thread):
                 % (self.cursor, document.get("dropped")))
         stored = 0
         for packet in packets:
+            if self.observer is not None:
+                self.observer(packet)
             reading = reading_from_packet(packet)
             if reading is not None:
                 self.store.append(reading)
@@ -825,6 +988,259 @@ def bootstrap(store, path, history_seconds):
     log("bootstrapped %d readings from %s" % (seeded, path))
 
 
+class ChargerController(threading.Thread):
+    """Keeps the kiosk tablet's battery between CHARGE_START and CHARGE_STOP percent.
+
+    Decides from the tablet's latest report and sends an absolute command -- {"charger":
+    "on"} or {"charger": "off"} -- down the bus to the dust node, which floats or drives
+    its charger pin. Absolute and idempotent on purpose: the bus may deliver a command
+    twice or not at all, and "on" twice is still "on", where "toggle" twice is a fault.
+
+    The decision is re-sent every CHARGER_REFRESH_SECONDS even when nothing changed, which
+    is what keeps the node's 30-minute failsafe from releasing the pin while "off" is still
+    wanted -- and what lets a lost command be corrected within minutes.
+    """
+
+    def __init__(self, store, upstream, node):
+        super().__init__(daemon=True)
+        self.store = store
+        self.upstream = upstream.rstrip("/")
+        self.node = node
+        self.lock = threading.Lock()
+        self.desired = None
+        self.reason = "no decision yet"
+        self.level = None
+        self.charging = None
+        self.reported_at = None
+        self.sent_at = 0.0
+        self.last_command = None
+        # Pick up where the last run left off. Without this every restart of the service
+        # forgot the tablet, called it silent and switched the charger ON until the next
+        # report arrived. The staleness rule still applies to the restored report.
+        restored = store.latest_tablet()
+        if restored is not None:
+            self.reported_at, self.level, self.charging = restored
+
+    def report(self, level_percent, charging):
+        with self.lock:
+            self.level = level_percent
+            self.charging = charging
+            self.reported_at = time.time()
+        self.store.add_tablet(level_percent, charging)
+        self.decide_and_send()
+
+    def _decide(self, now):
+        if self.reported_at is None or now - self.reported_at > TABLET_STALE_SECONDS:
+            return CHARGER_ON, "no battery report for %d min: charging to be safe" % (
+                TABLET_STALE_SECONDS // 60)
+        if self.level <= CHARGE_START_PERCENT:
+            return CHARGER_ON, "at or below %d%%" % CHARGE_START_PERCENT
+        if self.level >= CHARGE_STOP_PERCENT:
+            return CHARGER_OFF, "at or above %d%%" % CHARGE_STOP_PERCENT
+        # Between the thresholds nothing changes -- that gap is what stops it flapping.
+        # With no earlier decision, charging is the side to err on.
+        return self.desired or CHARGER_ON, "between %d%% and %d%%: holding" % (
+            CHARGE_START_PERCENT, CHARGE_STOP_PERCENT)
+
+    def _node_disagrees(self, state):
+        """True when the node's own frames show the pin in the other state.
+
+        Only a frame sent well after our last command counts: before that the command may
+        simply still be in flight. The common cause is a node that rebooted -- its pin comes
+        back floating (charger on) and it would otherwise wait for the next refresh, up to
+        five minutes, before cutting again.
+        """
+        pin = self.store.latest_charger_pin(self.node)
+        if pin is None:
+            return False
+        frame_at, cut = pin
+        if frame_at < self.sent_at + CHARGER_CONFIRM_SECONDS:
+            return False
+        return bool(cut) != (state == CHARGER_OFF)
+
+    def decide_and_send(self):
+        now = time.time()
+        with self.lock:
+            state, reason = self._decide(now)
+            changed = state != self.desired
+            due = (now - self.sent_at >= CHARGER_REFRESH_SECONDS
+                   or self._node_disagrees(state))
+            self.desired, self.reason = state, reason
+            if not (changed or due):
+                return
+            self.sent_at = now
+        if changed:
+            log("charger %s: %s" % (state, reason))
+        self._send(state)
+
+    def _send(self, state):
+        query = urllib.parse.urlencode({"dst": self.node, "ttl": CHARGER_COMMAND_TTL_SECONDS})
+        request = urllib.request.Request(
+            "%s/commands?%s" % (self.upstream, query),
+            data=json.dumps({"charger": state}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        outcome = {"state": state, "at": time.time()}
+        try:
+            with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT_SECONDS) as response:
+                outcome["queued"] = json.loads(response.read().decode("utf-8")).get("id")
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            outcome["error"] = str(error)
+            log("charger command %s not queued: %s" % (state, error))
+            with self.lock:
+                self.sent_at = 0.0          # retry on the next tick, not in five minutes
+        with self.lock:
+            self.last_command = outcome
+
+    def run(self):
+        while True:
+            time.sleep(CHARGER_TICK_SECONDS)
+            try:
+                self.decide_and_send()
+            except Exception as error:      # the loop must outlive any single failure
+                log("charger tick failed: %s" % error)
+
+    def status(self):
+        now = time.time()
+        pin = self.store.latest_charger_pin(self.node)
+        with self.lock:
+            return {
+                "level": self.level,
+                "charging": self.charging,
+                "reported_at": self.reported_at,
+                "report_age_seconds": round(now - self.reported_at, 1)
+                                      if self.reported_at else None,
+                "desired": self.desired,
+                "reason": self.reason,
+                "last_command": self.last_command,
+                # What the node says it is actually doing, from its own frames.
+                "node_pin_cut": pin[1] if pin else None,
+                "node_pin_age_seconds": round(now - pin[0], 1) if pin else None,
+                "thresholds": [CHARGE_START_PERCENT, CHARGE_STOP_PERCENT],
+                "node": self.node,
+            }
+
+
+class CleanerController(threading.Thread):
+    """Relays fan and mute commands to the air cleaner node and tracks what it reports.
+
+    Every command carries an id -- milliseconds since the epoch, so it keeps increasing
+    across restarts of this service -- and the node echoes the newest it applied as "cid".
+    It ignores an id it has already seen, which is what makes re-sending safe: a copy that
+    arrives after the panel took over cannot switch the cleaner back on.
+
+    One command is outstanding at a time. A newer one replaces it, because each is absolute
+    and only the latest is what was asked for. Fan and mute are merged into it so changing
+    one while the other is still in flight does not drop the first.
+    """
+
+    def __init__(self, upstream, node):
+        super().__init__(daemon=True)
+        self.upstream = upstream.rstrip("/")
+        self.node = node
+        self.lock = threading.Lock()
+        self.frame = None
+        self.frame_at = None
+        self.pending = None
+        self.pending_since = None
+        self.sent_at = 0.0
+        self.last_error = None
+        self.last_outcome = None
+        self.next_id = 0
+
+    def observe(self, packet):
+        if not isinstance(packet, dict) or packet.get("src") != self.node:
+            return
+        payload = packet.get("json")
+        if not isinstance(payload, dict) or payload.get("dev") != "cleaner":
+            return
+        with self.lock:
+            self.frame = payload
+            self.frame_at = packet.get("ts") if isinstance(packet.get("ts"), (int, float)) \
+                else time.time()
+            if self.pending is not None and isinstance(payload.get("cid"), int) \
+                    and payload["cid"] >= self.pending["cid"]:
+                self.last_outcome = {"cid": self.pending["cid"], "at": time.time(),
+                                     "result": "refused" if payload.get("rej")
+                                     and "fan" in self.pending else "applied"}
+                self.pending = None
+
+    def command(self, fan=None, mute=None):
+        """Queues an absolute command and sends it at once. Returns the command."""
+        with self.lock:
+            merged = dict(self.pending or {})
+            merged.pop("cid", None)
+            if fan is not None:
+                merged["fan"] = fan
+            if mute is not None:
+                merged["mute"] = mute
+            # Monotonic even if two commands land in the same millisecond.
+            self.next_id = max(self.next_id + 1, int(time.time() * MILLISECONDS))
+            merged["cid"] = self.next_id
+            self.pending = merged
+            self.pending_since = time.time()
+            self.sent_at = 0.0
+        self._tick()
+        return merged
+
+    def _tick(self):
+        now = time.time()
+        with self.lock:
+            if self.pending is None:
+                return
+            if now - self.pending_since > CLEANER_COMMAND_GIVE_UP_SECONDS:
+                log("cleaner command %s never echoed, giving up" % self.pending)
+                self.last_outcome = {"cid": self.pending["cid"], "at": now,
+                                     "result": "undelivered"}
+                self.pending = None
+                return
+            if now - self.sent_at < CLEANER_RESEND_SECONDS:
+                return
+            self.sent_at = now
+            command = dict(self.pending)
+        self._send(command)
+
+    def _send(self, command):
+        query = urllib.parse.urlencode({"dst": self.node, "ttl": CLEANER_COMMAND_TTL_SECONDS})
+        request = urllib.request.Request(
+            "%s/commands?%s" % (self.upstream, query),
+            data=json.dumps(command, separators=(",", ":")).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT_SECONDS):
+                pass
+            error = None
+        except (urllib.error.URLError, OSError, ValueError) as failure:
+            error = str(failure)
+            log("cleaner command %s not queued: %s" % (command, error))
+        with self.lock:
+            self.last_error = error
+
+    def run(self):
+        while True:
+            time.sleep(CLEANER_TICK_SECONDS)
+            try:
+                self._tick()
+            except Exception as error:      # the loop must outlive any single failure
+                log("cleaner tick failed: %s" % error)
+
+    def status(self):
+        now = time.time()
+        with self.lock:
+            frame = dict(self.frame) if self.frame else None
+            age = round(now - self.frame_at, 1) if self.frame_at else None
+            return {
+                "node": self.node,
+                "online": age is not None and age <= CLEANER_STALE_SECONDS,
+                "age_seconds": age,
+                # Straight from the node: fan (asked), drv (driving), st, pnl, mute, mv...
+                "state": frame,
+                "pending": dict(self.pending) if self.pending else None,
+                "last_outcome": self.last_outcome,
+                "last_error": self.last_error,
+                "levels": list(CLEANER_FAN_LEVELS),
+            }
+
+
 class HomeAssistantHandler(BaseHTTPRequestHandler):
     """Serves the page from disk and the history from memory.
 
@@ -835,6 +1251,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     store = None
     collector = None
+    charger = None
+    cleaner = None
     web_dir = DEFAULT_WEB_DIR
     path_prefix = DEFAULT_PATH_PREFIX
     started_at = time.time()
@@ -849,7 +1267,53 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_history(params)
         if route == "/link":
             return self._send_link(params)
+        if route == "/dust/latest":
+            return self._send_json(200, {"latest": self.store.latest_dust(
+                self._first(params, "src"))})
+        if route == "/tablet":
+            return self._send_json(200, self.charger.status())
+        if route == "/cleaner":
+            return self._send_json(200, self.cleaner.status())
         return self._send_static(route)
+
+    def do_POST(self):
+        route = self._strip_prefix(urllib.parse.urlsplit(self.path).path)
+        if route not in ("/tablet", "/cleaner"):
+            return self._send_json(405, {"error": "POST only on /tablet and /cleaner"})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_POST_BYTES:
+            return self._send_json(400, {"error": "expected a small JSON body"})
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except ValueError:
+            return self._send_json(400, {"error": "body is not JSON"})
+        if route == "/cleaner":
+            return self._post_cleaner(body)
+        level = body.get("level") if isinstance(body, dict) else None
+        if not isinstance(level, (int, float)) or isinstance(level, bool) \
+                or not 0 <= level <= PERCENT_SCALE:
+            return self._send_json(400, {"error": "level must be a percentage, 0-100"})
+        charging = body.get("charging")
+        if not isinstance(charging, bool):
+            charging = None
+        self.charger.report(float(level), charging)
+        self._send_json(200, self.charger.status())
+
+    def _post_cleaner(self, body):
+        if not isinstance(body, dict):
+            return self._send_json(400, {"error": "expected a JSON object"})
+        fan = body.get("fan")
+        mute = body.get("mute")
+        if fan is not None and fan not in CLEANER_FAN_LEVELS:
+            return self._send_json(400, {"error": "fan must be one of %s"
+                                                  % ", ".join(CLEANER_FAN_LEVELS)})
+        if mute is not None and not isinstance(mute, bool):
+            return self._send_json(400, {"error": "mute must be true or false"})
+        if fan is None and mute is None:
+            return self._send_json(400, {"error": "nothing to do: give fan and/or mute"})
+        self.cleaner.command(fan, mute)
+        # Accepted, not done: the node confirms in its next frame, a few seconds away.
+        self._send_json(202, self.cleaner.status())
 
     def _strip_prefix(self, path):
         if self.path_prefix and path.startswith(self.path_prefix):
@@ -871,7 +1335,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
         # However the query is written, the answer stays a chart's worth of points.
         bucket = max(bucket, window_seconds / MAX_BUCKET_POINTS, MIN_BUCKET_SECONDS)
         source = self._first(params, "src")
-        self._send_json(200, self.store.series(window_seconds, bucket, source))
+        self._send_json(200, self.store.series(window_seconds, bucket, source,
+                                               self._first(params, "link_src")))
 
     def _send_link(self, params):
         window, error = self._float_param(params, "window", MIN_BUCKET_SECONDS,
@@ -968,10 +1433,19 @@ def main():
     collector = Collector(env_text("HA_UPSTREAM", DEFAULT_UPSTREAM), store,
                           env_int("HA_POLL_WAIT_SECONDS", DEFAULT_POLL_WAIT_SECONDS),
                           env_text("HA_SENSOR_MAC", ""))
+    cleaner = CleanerController(env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
+                                env_text("HA_CLEANER_NODE", DEFAULT_CLEANER_NODE))
+    collector.observer = cleaner.observe
     collector.start()
+    cleaner.start()
+    charger = ChargerController(store, env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
+                                env_text("HA_CHARGER_NODE", DEFAULT_CHARGER_NODE))
+    charger.start()
 
     HomeAssistantHandler.store = store
     HomeAssistantHandler.collector = collector
+    HomeAssistantHandler.charger = charger
+    HomeAssistantHandler.cleaner = cleaner
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)
     HomeAssistantHandler.path_prefix = env_text("HA_PATH_PREFIX", DEFAULT_PATH_PREFIX)
     HomeAssistantHandler.started_at = time.time()

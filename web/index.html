@@ -16,10 +16,13 @@
        border at 1.7:1 is what actually draws the card edge -- the fill alone cannot. The
        same border is the chart gridline, which wants to be exactly this quiet. */
     --panel: #12151a; --line: #303539;
-    --series-0: #60a5fa; --series-1: #fb923c; --series-b: #c4b5fd;
+    --series-0: #60a5fa; --series-1: #fb923c; --series-2: #34d399; --series-b: #c4b5fd;
     /* Link panel: good is green, and the two loss modes are the warn/bad hues already used
        by the status cards, so a glance at the chart and a glance at the cards agree. */
     --series-ok: #7bc47f; --series-out: #f08080; --series-ack: #e0a458;
+    /* Dust. PM2.5 is the headline figure, so it gets the strongest hue. */
+    --series-pm1: #2dd4bf; --series-pm25: #facc15; --series-pm10: #f472b6;
+    --series-tab: #38bdf8;
     --series-att: #93c5fd;
   }
   html { color-scheme: dark; }
@@ -70,8 +73,13 @@
   .chart .marker { stroke: var(--bg); stroke-width: 2; }
   .series-0 { stroke: var(--series-0); fill: var(--series-0); }
   .series-1 { stroke: var(--series-1); fill: var(--series-1); }
+  .series-2 { stroke: var(--series-2); fill: var(--series-2); }
   .series-b { stroke: var(--series-b); fill: var(--series-b); }
   .series-ok { stroke: var(--series-ok); fill: var(--series-ok); }
+  .series-pm1 { stroke: var(--series-pm1); fill: var(--series-pm1); }
+  .series-tab { stroke: var(--series-tab); fill: var(--series-tab); }
+  .series-pm25 { stroke: var(--series-pm25); fill: var(--series-pm25); }
+  .series-pm10 { stroke: var(--series-pm10); fill: var(--series-pm10); }
   .series-out { stroke: var(--series-out); fill: var(--series-out); }
   .series-ack { stroke: var(--series-ack); fill: var(--series-ack); }
   .series-att { stroke: var(--series-att); fill: var(--series-att); }
@@ -86,12 +94,26 @@
                         border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
   .readout { color: var(--muted); font-size: 12px; min-height: 18px;
              font-variant-numeric: tabular-nums; }
+  /* Air cleaner. The pressed button is what the node is asked to run; a button that is
+     pressed but not yet confirmed by the node is outlined only, so a click never looks
+     done before the cleaner has actually answered. */
+  .cleaner { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 6px; }
+  .segmented { display: inline-flex; border: 1px solid var(--line); border-radius: 9px;
+               overflow: hidden; }
+  .segmented button { font: inherit; font-size: 15px; color: var(--fg); background: var(--panel);
+                      border: 0; border-right: 1px solid var(--line); padding: 10px 18px;
+                      min-width: 64px; cursor: pointer; }
+  .segmented button:last-child { border-right: 0; }
+  .segmented button.on { background: var(--fg); color: var(--bg); }
+  .segmented button.sending { box-shadow: inset 0 0 0 2px var(--warn); }
+  .segmented button:disabled { color: var(--muted); cursor: default; }
+  .cleaner-note { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+                  min-height: 18px; }
+  .cleaner-note.alert { color: var(--bad); }
 </style>
 </head>
 <body>
 <h1>Home Assistant</h1>
-<div class="sub">Dummy ESP-NOW sensor, link quality from sequence-number gaps.
-Refreshing every second.</div>
 
 <div id="banner" class="banner"></div>
 
@@ -121,22 +143,37 @@ Refreshing every second.</div>
     <div class="value qunknown" id="battery">&mdash;</div>
     <div class="note" id="batteryNote">not wired</div>
   </div>
+  <div class="card">
+    <div class="label">dust PM2.5</div>
+    <div class="value qunknown" id="dust">&mdash;</div>
+    <div class="note" id="dustNote">not reporting</div>
+  </div>
+  <div class="card">
+    <div class="label">tablet</div>
+    <div class="value qunknown" id="tablet">&mdash;</div>
+    <div class="note" id="tabletNote">no report yet</div>
+  </div>
 </div>
 
+<h2>Air cleaner</h2>
+<div class="cleaner">
+  <div class="segmented" id="cleanerFan">
+    <button data-fan="off">Off</button><button data-fan="low">Low</button><button
+      data-fan="med">Medium</button><button data-fan="high">High</button>
+  </div>
+  <div class="segmented" id="cleanerMute">
+    <button data-mute="false">Sound</button><button data-mute="true">Mute</button>
+  </div>
+</div>
+<div class="cleaner-note" id="cleanerNote">waiting for the cleaner&hellip;</div>
+
 <h2>Temperatures</h2>
-<div class="sub" style="margin-bottom:8px">One card per sensor on the bus, each corrected
-from its own calibration. No average across them &mdash; nothing says they are measuring
-the same thing.</div>
 <div class="grid" id="sensorCards">
   <div class="card"><div class="label">sensors</div>
   <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
 </div>
 
 <h2>History</h2>
-<div class="sub" style="margin-bottom:8px">Recorded here, not on the bus &mdash; this
-service follows the packet stream on its own cursor and keeps a day of readings, so the
-curve survives the bus&rsquo;s one-hour window and its own restarts. Shaded bands are the
-minimum and maximum within each bucket, so smoothing never hides a spike.</div>
 <div class="ranges" id="ranges"></div>
 <div class="legend" id="legend"></div>
 <svg class="chart" id="tempChart" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMid meet"
@@ -144,27 +181,20 @@ minimum and maximum within each bucket, so smoothing never hides a spike.</div>
 <div class="legend" id="batteryLegend"></div>
 <svg class="chart" id="batteryChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
      role="img" aria-label="Battery voltage and link quality history"></svg>
+<div class="legend" id="dustLegend"></div>
+<svg class="chart" id="dustChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
+     role="img" aria-label="Dust history"></svg>
 
-<div class="sub" style="margin:2px 0 0">Battery is the left scale in volts, link quality
-the right scale in percent. Quality combines both ways the radio can fail: <b>delivery</b> (did the reading arrive at all &mdash; a hole in the sequence numbers
-means it never did) times <b>efficiency</b> (how many transmissions it took). 100% is every
-reading delivered on its first attempt. Everything delivered but sent five times each is
-20%, and so is one reading in five arriving first time &mdash; both cost the same and both
-mean the radio is struggling. Hover for the two components behind any point.</div>
 <div class="readout" id="readout">&nbsp;</div>
 
-<h2>Detail</h2>
-<table>
-  <tbody id="detail"><tr><td class="muted">loading&hellip;</td></tr></tbody>
-</table>
-
 <h2>Gateway</h2>
-<div class="sub" style="margin-bottom:6px">The relay's own losses. Packets its ring
-overflowed are counted here and are <b>not</b> a signal problem &mdash; at 10&nbsp;packets/s
-this is the expected bottleneck, not the radio.</div>
 <table>
   <thead><tr><th>gateway</th><th>relayed</th><th>dropped by ring</th><th>last seen</th></tr></thead>
   <tbody id="gateways"><tr><td colspan="4" class="muted">loading&hellip;</td></tr></tbody>
+</table>
+<table style="margin-top:10px">
+  <thead><tr><th>client</th><th>device</th><th>packets</th><th>last seen</th></tr></thead>
+  <tbody id="clients"><tr><td colspan="4" class="muted">loading&hellip;</td></tr></tbody>
 </table>
 
 <footer id="footer">&nbsp;</footer>
@@ -179,6 +209,8 @@ const ESPNOW = "/espnow";
 // 2026-09-27. Old MACs stay in the bus and in the recorded history until they age out,
 // which is why this has to be right rather than inferred.
 const SENSOR = "98:c3:77:8f:a1:4c";
+// The PMS dust sensor on the old ESP8266. Lowercase: the bus normalises MACs that way.
+const DUST_NODE = "84:f3:eb:da:f4:8e";
 // One frame per ~10 s, so five minutes is about thirty frames: enough for the ratio to
 // mean something, still recent enough to reflect the link as it is. A 30 s window would
 // hold three samples and let a single lost frame read as 33% loss.
@@ -192,6 +224,14 @@ const MAX_BARS = 4;
 const STALE_AFTER_SECONDS = CYCLE_SECONDS * STALE_CYCLES;
 
 const el = (id) => document.getElementById(id);
+
+// One failed poll is a blip -- the tablet's WiFi, a request cut short -- and the next poll a
+// second later recovers it. Banner only once polls have been failing for this long; until
+// then the footer still records the error, so a blip can be read after the fact.
+const CONNECTION_GRACE_MS = 5000;
+let failingSince = null;
+let tickRunning = false;
+let lastPollError = null;
 
 function setBanner(text, kind) {
   const banner = el("banner");
@@ -244,8 +284,6 @@ function renderLink(link, state) {
     // The notes too: left alone they keep the last real numbers and read as current.
     el("ratioNote").textContent = "delivery \u00d7 efficiency";
     el("lostNote").textContent = "per reading";
-    el("detail").innerHTML = '<tr><td class="muted">waiting for frames carrying an '
-      + 'attempt number</td></tr>';
     return;
   }
   bars.textContent = "●".repeat(link.bars) + "○".repeat(MAX_BARS - link.bars);
@@ -257,32 +295,22 @@ function renderLink(link, state) {
     + (link.efficiency * 100).toFixed(0) + "% efficient";
   el("lost").textContent = link.attempts_per_reading.toFixed(2);
   el("lostNote").textContent = link.attempts + " sends for " + link.readings + " readings";
+}
 
-  const percent = (value) => (value * 100).toFixed(1) + "%";
-  const rows = [
-    ["link quality", link.quality_percent.toFixed(1) + "% (" + link.quality + ")"],
-    ["  delivery", link.readings + " of " + link.expected + " readings arrived ("
-      + percent(link.delivery_rate) + ")"],
-    ["  efficiency", link.readings + " readings from " + link.attempts
-      + " transmissions (" + percent(link.efficiency) + ")"],
-    ["readings missed entirely", link.missed
-      + (link.missed ? " — no copy of these ever arrived" : "")],
-    ["readings in window", link.readings + " over " + link.window_seconds + " s"],
-    ["sent once, acknowledged", link.first_try + " (" + percent(link.first_try_rate) + ")"],
-    ["transmissions made", link.attempts],
-    ["copies that arrived here", link.arrived
-      + " (" + link.copies_per_reading.toFixed(2) + " per reading)"],
-    ["lost on the way out", link.outbound_lost
-      + " (" + percent(link.outbound_loss_rate) + " of sends)"],
-    ["arrived but not acknowledged", link.unacknowledged
-      + " (" + percent(link.ack_loss_rate) + " of arrivals)"],
-    ["last packet", state ? state.age_seconds.toFixed(1) + " s ago" : "–"],
-    ["packets buffered by the bus (1 h cap)", state ? state.packets : "–"],
-    ["rssi", "not available — the ESP8266 gateway cannot measure it, which is why "
-             + "this is measured from attempt numbers instead"],
-  ];
-  el("detail").innerHTML = rows
-    .map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("");
+// Every node the bus has heard from, named where it is one of ours. An unknown MAC here is
+// worth noticing: something new is transmitting on the gateway's channel.
+const KNOWN_CLIENTS = { [SENSOR]: "temperature node", [DUST_NODE]: "dust node",
+                        "90:da:72:87:58:80": "air cleaner" };
+
+function renderClients(sources) {
+  const entries = Object.entries(sources || {})
+    .sort(([, a], [, b]) => a.age_seconds - b.age_seconds);
+  el("clients").innerHTML = entries.length === 0
+    ? '<tr><td colspan="4" class="muted">no client heard yet</td></tr>'
+    : entries.map(([mac, s]) => `<tr><td class="mac">${mac}</td>`
+        + `<td${KNOWN_CLIENTS[mac] ? "" : ' class="muted"'}>${KNOWN_CLIENTS[mac] || "unknown"}</td>`
+        + `<td>${s.packets}</td>`
+        + `<td class="muted">${s.age_seconds.toFixed(0)} s ago</td></tr>`).join("");
 }
 
 function renderGateways(gateways) {
@@ -303,20 +331,29 @@ function renderGateways(gateways) {
 // without awaiting, one of which blanked the reading to a dash while the other filled it
 // in; whichever settled last won, so the value visibly flickered once a second.
 async function tick() {
+  // A poll slower than the interval must not overlap the next one: two in flight finish in
+  // either order, and the older one would repaint stale state over the newer.
+  if (tickRunning) return;
+  tickRunning = true;
   try {
-    const [sourcesResponse, latestResponse, gatewaysResponse, linkResponse] =
+    const [sourcesResponse, latestResponse, gatewaysResponse, linkResponse, dustResponse,
+           tabletResponse] =
       await Promise.all([
         fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
         fetch(`${ESPNOW}/latest`),
         fetch(`${ESPNOW}/gateways`),
         // Quality comes from this service, which dedupes retransmissions; the bus cannot.
-        fetch(`${LINK}?window=${WINDOW_SECONDS}`),
+        fetch(`${LINK}?window=${WINDOW_SECONDS}&src=${SENSOR}`),
+        fetch(`${DUST_LATEST}?src=${DUST_NODE}`),
+        fetch(TABLET),
       ]);
     if (!sourcesResponse.ok) throw new Error("espnow /sources HTTP " + sourcesResponse.status);
     const sources = (await sourcesResponse.json()).sources;
     const latest = (await latestResponse.json()).latest;
     const gateways = (await gatewaysResponse.json()).gateways;
     const link = linkResponse.ok ? await linkResponse.json() : null;
+    const dustLatest = dustResponse.ok ? (await dustResponse.json()).latest : null;
+    const tabletStatus = tabletResponse.ok ? await tabletResponse.json() : null;
 
     // Prefer the configured sensor; fall back to any single source that is transmitting,
     // so the page is still useful if the MAC differs from what was hardcoded.
@@ -328,19 +365,36 @@ async function tick() {
     // A second round trip, because the window has to start from this source's last id and
     // that only arrives with /sources. Asking for a fixed span from 0 would drag the whole
     // hour back every second.
+    // Averages for every node that carries temperatures -- the dust node has a DS18B20
+    // too. Each node's window starts from its own last id.
     let averages = {};
-    if (state && typeof state.last_id === "number") {
-      const from = Math.max(0, state.last_id - AVERAGE_SAMPLES * 3);
+    for (const node of [mac, DUST_NODE]) {
+      const nodeState = node ? sources[node] : null;
+      if (!nodeState || typeof nodeState.last_id !== "number") continue;
+      const from = Math.max(0, nodeState.last_id - AVERAGE_SAMPLES * 3);
       const recent = await (await fetch(
-        `${ESPNOW}/packets?since=${from}&src=${mac}&limit=${AVERAGE_SAMPLES * 3}`)).json();
-      averages = averagesFrom(recent.packets || []);
+        `${ESPNOW}/packets?since=${from}&src=${node}&limit=${AVERAGE_SAMPLES * 3}`)).json();
+      Object.assign(averages, averagesFrom(recent.packets || []));
     }
 
     renderLink(link, state);
     renderLastPacket(state);
     renderGateways(gateways);
-    renderSensors(packet, mac, averages);
+    renderClients(sources);
+    // One card per sensor, whichever node it hangs off.
+    const dustPacket = latest[DUST_NODE];
+    const dustSensors = dustPacket && dustPacket.json ? sensorsIn(dustPacket.json) : [];
+    const knownBefore = DUST_SENSOR_IDS.size;
+    dustSensors.forEach((sensor) => DUST_SENSOR_IDS.add(sensor.id));
+    if (DUST_SENSOR_IDS.size !== knownBefore) {
+      refreshHistory();     // relabel the chart now, not at the next 15 s refresh
+    }
+    const allSensors = holdSensors(
+      (packet && packet.json ? sensorsIn(packet.json) : []).concat(dustSensors), Date.now());
+    renderSensors(allSensors.length ? { json: { s: allSensors } } : packet, mac, averages);
     renderBattery(packet);
+    renderDust(latest[DUST_NODE], dustLatest);
+    renderTablet(tabletStatus);
 
     if (!state) {
       setBanner("No sensor is transmitting. Is the ESP32 powered and on channel 1?", "bad");
@@ -366,10 +420,19 @@ async function tick() {
     } else {
       setBanner("", "");
     }
-    el("footer").textContent = "updated " + new Date().toLocaleTimeString();
+    failingSince = null;
+    el("footer").textContent = "updated " + new Date().toLocaleTimeString()
+      + (lastPollError ? ` \u00b7 last error ${lastPollError}` : "");
   } catch (error) {
-    setBanner("Cannot reach espnow-service: " + error.message, "bad");
-    el("footer").textContent = "last attempt failed at " + new Date().toLocaleTimeString();
+    const now = Date.now();
+    failingSince = failingSince === null ? now : failingSince;
+    lastPollError = `${new Date(now).toLocaleTimeString()}: ${error.message}`;
+    if (now - failingSince >= CONNECTION_GRACE_MS) {
+      setBanner("Cannot reach espnow-service: " + error.message, "bad");
+    }
+    el("footer").textContent = "last attempt failed at " + lastPollError;
+  } finally {
+    tickRunning = false;
   }
 }
 
@@ -419,8 +482,12 @@ function averagesFrom(packets) {
   return averages;
 }
 
+// Sensors seen on the dust node. Its DS18B20 is found by searching the bus, so its id is
+// not known in advance; until it gets a name above it is labelled by where it is.
+const DUST_SENSOR_IDS = new Set();
+
 function nameOf(id) {
-  return SENSOR_NAMES[id] || id;
+  return SENSOR_NAMES[id] || (DUST_SENSOR_IDS.has(id) ? "dust node" : id);
 }
 
 function statusOf(sensor) {
@@ -476,6 +543,144 @@ function renderBattery(packet) {
   note.className = (label === "low" || label === "critical") ? "note alert" : "note";
 }
 
+// European Air Quality Index bands for PM2.5 and PM10 (EEA), in ug/m3. The index is
+// defined on longer averages than a 10 s frame, so on a live reading this is indicative:
+// it says which side of each line the air is on right now, not an official rating.
+// "very poor" and "extremely poor" share the worst colour.
+const PM25_BANDS = [[0, "good", "q4"], [10, "fair", "q3"], [20, "moderate", "q2"],
+                    [25, "poor", "q1"], [50, "very poor", "q0"], [75, "extremely poor", "q0"]];
+const PM10_BANDS = [[0, "good", "q4"], [20, "fair", "q3"], [40, "moderate", "q2"],
+                    [50, "poor", "q1"], [100, "very poor", "q0"], [150, "extremely poor", "q0"]];
+// Past this the dust node has missed at least a couple of cycles.
+const DUST_STALE_SECONDS = 30;
+
+function bandOf(bands, value) {
+  return bands.filter(([floor]) => value >= floor).pop();
+}
+
+// The values come from the recorder, already calibrated. The raw bus frame is used only to
+// tell "node alive, PMS silent" (a frame with no pm) from "node not reporting" (no frame).
+function renderDust(packet, calibrated) {
+  const value = el("dust");
+  const note = el("dustNote");
+  const framesPm = packet && packet.json && packet.json.pm;
+  const hasPm = Array.isArray(framesPm) && framesPm.length === DUST_SERIES.length;
+  const pm = hasPm && calibrated
+    ? [calibrated.pm.pm1, calibrated.pm.pm25, calibrated.pm.pm10].map(Math.round) : null;
+  if (!pm) {
+    value.textContent = "\u2014";
+    value.className = "value qunknown";
+    note.textContent = packet ? "sensor not sending data" : "not reporting";
+    note.className = packet ? "note alert" : "note";
+    return;
+  }
+  const [pm1, pm25, pm10] = pm;
+  const [, label, colour] = bandOf(PM25_BANDS, pm25);
+  const [, label10] = bandOf(PM10_BANDS, pm10);
+  const age = calibrated.ts ? Date.now() / 1000 - calibrated.ts : 0;
+  value.textContent = pm25 + " \u00b5g/m\u00b3";
+  value.className = "value " + colour;
+  note.textContent = `${label} \u00b7 PM1 ${pm1} \u00b7 PM10 ${pm10} (${label10})`
+    + (age > DUST_STALE_SECONDS ? ` \u00b7 ${age.toFixed(0)} s old` : "");
+  note.className = age > DUST_STALE_SECONDS ? "note alert" : "note";
+}
+
+// The tablet's battery and what is being done about it. "requested" is the controller's
+// decision; the node's own frames say what the pin is actually doing, and the two are
+// shown separately when they disagree -- a command in flight, or a node that is not
+// receiving.
+function renderTablet(status) {
+  const value = el("tablet");
+  const note = el("tabletNote");
+  if (REPORTS_BATTERY && reportProblem) {
+    // On the kiosk, its own reporting problem outranks everything else on the card.
+    value.textContent = "\u2014";
+    value.className = "value qunknown";
+    note.textContent = reportProblem;
+    note.className = "note alert";
+    return;
+  }
+  if (!status || typeof status.level !== "number") {
+    value.textContent = "\u2014";
+    value.className = "value qunknown";
+    note.textContent = status && status.desired
+      ? `no report \u00b7 charger ${status.desired}` : "no report yet";
+    note.className = "note";
+    return;
+  }
+  const [low, high] = status.thresholds;
+  value.textContent = Math.round(status.level) + "%";
+  value.className = "value " + (status.level < low ? "q1" : status.level > high ? "q3" : "q4");
+  const parts = [status.charging ? "charging" : "on battery",
+                 `charger ${status.desired}`];
+  const nodeSays = status.node_pin_cut === 1 ? "off" : status.node_pin_cut === 0 ? "on" : null;
+  if (nodeSays !== null && nodeSays !== status.desired) {
+    parts.push(`node still ${nodeSays}`);
+  }
+  if (status.report_age_seconds > BATTERY_REPORT_MS / 1000 * 3) {
+    parts.push(`${Math.round(status.report_age_seconds / 60)} min old`);
+  }
+  note.textContent = parts.join(" \u00b7 ");
+  note.className = status.report_age_seconds > BATTERY_REPORT_MS / 1000 * 3
+    ? "note alert" : "note";
+}
+
+// Reads this device's own battery and posts it. The Battery Status API is there in Android
+// WebView, which Fully Kiosk runs on; Fully's own JS interface is the fallback.
+async function readBattery() {
+  if (navigator.getBattery) {
+    const battery = await navigator.getBattery();
+    return { level: battery.level * 100, charging: battery.charging, battery };
+  }
+  if (window.fully && typeof window.fully.getBatteryLevel === "function") {
+    return { level: Number(window.fully.getBatteryLevel()),
+             charging: typeof window.fully.isPlugged === "function"
+               ? !!window.fully.isPlugged() : undefined };
+  }
+  return null;
+}
+
+// On the kiosk itself, what happened to the last report attempt -- shown on the tablet card,
+// because a report that silently fails looks identical to one that was never tried.
+let reportProblem = null;
+
+function batteryUnavailableReason() {
+  if (!window.isSecureContext) {
+    return "can't read battery: page is not HTTPS, and no Fully Kiosk JS interface";
+  }
+  return "can't read battery: no Battery API and no Fully Kiosk JS interface";
+}
+
+async function reportBattery() {
+  try {
+    const reading = await readBattery();
+    if (!reading || !isFinite(reading.level)) {
+      reportProblem = batteryUnavailableReason();
+      return;
+    }
+    const body = { level: Math.round(reading.level) };
+    if (typeof reading.charging === "boolean") body.charging = reading.charging;
+    const response = await fetch(TABLET, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    reportProblem = response.ok ? null : `report refused: HTTP ${response.status}`;
+  } catch (error) {
+    reportProblem = "report failed: " + error.message;
+  }
+}
+
+async function startBatteryReports() {
+  await reportBattery();
+  setInterval(reportBattery, BATTERY_REPORT_MS);
+  try {
+    const reading = await readBattery();
+    if (reading && reading.battery) {
+      // Report the moment it changes too, not only once a minute.
+      reading.battery.addEventListener("levelchange", reportBattery);
+      reading.battery.addEventListener("chargingchange", reportBattery);
+    }
+  } catch (error) { /* interval reporting still runs */ }
+}
+
 // The firmware sets "lv":1 on every frame it sends while parked for low voltage.
 function isParked(packet) {
   return !!(packet && packet.json && packet.json.lv === 1);
@@ -484,6 +689,31 @@ function isParked(packet) {
 // One card per sensor, each standing on its own. Deliberately no average across them:
 // nothing says two sensors on this bus are in the same medium, and a mean of a probe in a
 // boiler and one on a shelf is a number describing nothing.
+// A sensor missing from one frame is a failed read, not a removed sensor: the dust node drops
+// a DS18B20 from roughly one frame in ten. Its last good reading stays on the tile, marked
+// with its age, and the tile only goes once nothing has come from it for SENSOR_HOLD_MS.
+const SENSOR_HOLD_MS = 60 * 1000;
+const lastSeenSensors = new Map();
+
+function holdSensors(current, now) {
+  current.filter((sensor) => typeof sensor.t === "number")
+    .forEach((sensor) => lastSeenSensors.set(sensor.id, { sensor, at: now }));
+  const live = new Map(current.map((sensor) => [sensor.id, sensor]));
+  const shown = [];
+  // The map keeps first-seen order, so a tile keeps its place whether fresh or held.
+  lastSeenSensors.forEach(({ sensor, at }, id) => {
+    if (now - at > SENSOR_HOLD_MS) {
+      lastSeenSensors.delete(id);
+      return;
+    }
+    const fresh = live.get(id);
+    shown.push(fresh && typeof fresh.t === "number" ? fresh
+      : Object.assign({}, sensor, { heldSeconds: Math.round((now - at) / 1000) }));
+  });
+  // Reported but never read yet: shown as it comes, which is "no reading".
+  return shown.concat(current.filter((sensor) => !lastSeenSensors.has(sensor.id)));
+}
+
 function renderSensors(packet, mac, averages) {
   const grid = el("sensorCards");
   const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
@@ -526,6 +756,9 @@ function renderSensors(packet, mac, averages) {
     if (isAlert) {
       parts.push(label);
     }
+    if (sensor.heldSeconds !== undefined) {
+      parts.push(`last reading ${sensor.heldSeconds} s ago`);
+    }
     return `<div class="card"><div class="label">${nameOf(sensor.id)} `
          + `<span class="mac muted">${sensor.id}</span></div>`
          + `<div class="value">${primary.toFixed(2)} \u00b0C</div>`
@@ -547,6 +780,15 @@ function renderSensors(packet, mac, averages) {
 // the route strips the prefix, and the service strips it too if it survives.
 const HISTORY = "/home-assistant/history";
 const LINK = "/home-assistant/link";
+// Newest dust reading with the server-side calibration applied -- the same correction the
+// chart gets, so the card and the curve always agree.
+const DUST_LATEST = "/home-assistant/dust/latest";
+const TABLET = "/home-assistant/tablet";
+// Only the kiosk reports its battery. Any browser can read its OWN battery, so without an
+// explicit opt-in a laptop opening this page would start steering the tablet's charger.
+// The kiosk's start URL carries ?tablet=1.
+const REPORTS_BATTERY = new URLSearchParams(location.search).get("tablet") === "1";
+const BATTERY_REPORT_MS = 60000;
 const RANGES = [{ label: "1 h", hours: 1 }, { label: "6 h", hours: 6 },
                 { label: "24 h", hours: 24 }];
 const DEFAULT_RANGE_HOURS = 24;
@@ -567,6 +809,15 @@ const BATTERY_LINK_HEIGHT = 220;
 // identical, which is the one thing this chart exists to distinguish.
 const LINK_EXTENT = { low: 0, high: 1 };
 const LINK_SERIES = [{ key: "quality", name: "link quality", className: "series-ok" }];
+const DUST_HEIGHT = 220;
+const DUST_SERIES = [
+  { key: "pm1", name: "PM1.0", className: "series-pm1" },
+  { key: "pm25", name: "PM2.5", className: "series-pm25" },
+  { key: "pm10", name: "PM10", className: "series-pm10" },
+];
+// Clean air sits near zero, so the axis starts there and is at least this tall -- fitted
+// tighter, a few ug/m3 of sensor noise would fill the panel and look like an event.
+const MIN_DUST_SPAN_UG = 30;
 // Both gutters the same width, so the panels' x axes line up even though only some of them
 // carry a right-hand scale. Misaligned panels cannot be read against each other.
 const PAD_LEFT = 52, PAD_RIGHT = 52, PAD_TOP = 14, PAD_BOTTOM = 28;
@@ -734,7 +985,7 @@ function tracesFor() {
   return seriesOrder.map((identifier, index) => ({
     key: identifier,
     name: nameOf(identifier),
-    className: `series-${index % 2}`,
+    className: `series-${index % 3}`,
     points: history.sensors[identifier] || [],
   })).filter((trace) => trace.points.length);
 }
@@ -743,6 +994,24 @@ function batteryTrace() {
   const points = (history && history.battery) || [];
   return points.length
     ? [{ key: "battery", name: "battery", className: "series-b", points }] : [];
+}
+
+function dustTraces() {
+  const dust = (history && history.dust) || {};
+  return DUST_SERIES
+    .map((series) => ({ ...series, points: dust[series.key] || [] }))
+    .filter((trace) => trace.points.length);
+}
+
+function dustExtent(traces) {
+  const fitted = extentOf(traces, MIN_DUST_SPAN_UG);
+  return { low: 0, high: Math.max(fitted ? fitted.high : 0, MIN_DUST_SPAN_UG) };
+}
+
+function tabletTrace() {
+  const points = (history && history.tablet) || [];
+  return points.length
+    ? [{ key: "tablet", name: "tablet battery", className: "series-tab", points }] : [];
 }
 
 function linkTraces() {
@@ -754,6 +1023,10 @@ function linkTraces() {
 
 // Percent for anything on the link panel, volts for the battery, degrees for the rest.
 function unitOf(key) {
+  if (key === "tablet") return { suffix: "%", scale: 100, decimals: 0 };
+  if (key === "dust" || DUST_SERIES.some((series) => series.key === key)) {
+    return { suffix: " \u00b5g/m\u00b3", scale: 1, decimals: 0 };
+  }
   if (LINK_SERIES.some((series) => series.key === key)) {
     return { suffix: "%", scale: 100, decimals: 0 };
   }
@@ -763,7 +1036,7 @@ function unitOf(key) {
 
 function formatValue(key, value) {
   const unit = unitOf(key);
-  return (value * unit.scale).toFixed(unit.decimals) + (unit.suffix === "%" ? "%" : unit.suffix);
+  return (value * unit.scale).toFixed(unit.decimals) + unit.suffix;
 }
 
 // One descriptor per stacked panel, so the panels share the x axis and the range while
@@ -773,6 +1046,7 @@ function panels() {
   const temperatures = tracesFor();
   const battery = batteryTrace();
   const link = linkTraces();
+  const dust = dustTraces();
   return [
     { svgId: "tempChart", legendId: "legend", height: TEMP_HEIGHT,
       empty: "no temperatures recorded yet",
@@ -787,8 +1061,13 @@ function panels() {
                              + "attempt number",
       groups: [
         { key: "battery", traces: battery, extent: extentOf(battery, MIN_BATTERY_SPAN_V) },
-        { key: "quality", traces: link, extent: LINK_EXTENT },
+        // The tablet's battery is a percentage too, so it shares the right-hand axis.
+        { key: "quality", traces: link.concat(tabletTrace()), extent: LINK_EXTENT },
       ] },
+    { svgId: "dustChart", legendId: "dustLegend", height: DUST_HEIGHT,
+      empty: "no dust readings yet",
+      note: dust.length ? "" : "no dust readings yet",
+      groups: [{ key: "dust", traces: dust, extent: dustExtent(dust) }] },
   ];
 }
 
@@ -860,7 +1139,7 @@ function drawHover(ts, rows) {
 }
 
 function attachHover() {
-  ["tempChart", "batteryChart"].forEach((svgId) => {
+  ["tempChart", "batteryChart", "dustChart"].forEach((svgId) => {
     const svg = el(svgId);
     svg.onpointermove = (event) => {
       if (!history) return;
@@ -902,7 +1181,9 @@ function attachHover() {
 
 async function refreshHistory() {
   try {
-    const response = await fetch(`${HISTORY}?hours=${rangeHours}`);
+    // link_src: the quality curve is the temperature node's link. Two nodes in different
+    // places have two different links, and one score over both would describe neither.
+    const response = await fetch(`${HISTORY}?hours=${rangeHours}&link_src=${SENSOR}`);
     if (!response.ok) throw new Error("HTTP " + response.status);
     history = await response.json();
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
@@ -917,6 +1198,99 @@ async function refreshHistory() {
   }
 }
 
+// --- air cleaner ---------------------------------------------------------------------
+// The node is the authority: buttons show what IT reports, not what was clicked. It may
+// refuse a speed (the cleaner's own panel is running one) or drop it (someone pressed a
+// button on the cleaner), and the page has to say so rather than keep a button lit.
+const CLEANER = "/home-assistant/cleaner";
+const CLEANER_REFRESH_MS = 1000;
+const CLEANER_LABELS = { off: "off", low: "low", med: "medium", high: "high" };
+const CLEANER_LINES = ["low", "med", "high"];
+
+function panelSpeeds(mask) {
+  return CLEANER_LINES.filter((name, bit) => mask & (1 << bit))
+    .map((name) => CLEANER_LABELS[name]).join(" + ");
+}
+
+function renderCleaner(status) {
+  const note = el("cleanerNote");
+  const fanButtons = el("cleanerFan").querySelectorAll("button");
+  const muteButtons = el("cleanerMute").querySelectorAll("button");
+  const state = status && status.state;
+  const pending = status && status.pending;
+  const usable = Boolean(state && status.online);
+  fanButtons.forEach((button) => {
+    button.disabled = !usable;
+    button.classList.toggle("on", usable && state.fan === button.dataset.fan);
+    button.classList.toggle("sending", Boolean(pending && pending.fan === button.dataset.fan));
+  });
+  muteButtons.forEach((button) => {
+    const wantsMute = button.dataset.mute === "true";
+    button.disabled = !usable;
+    button.classList.toggle("on", usable && Boolean(state.mute) === wantsMute);
+    button.classList.toggle("sending", Boolean(pending && pending.mute === wantsMute));
+  });
+  if (!state) {
+    note.textContent = "the cleaner has not reported yet";
+    note.className = "cleaner-note alert";
+    return;
+  }
+  const parts = [];
+  if (!status.online) parts.push(`offline \u00b7 last heard ${Math.round(status.age_seconds)} s ago`);
+  if (state.st === "on") parts.push(`running ${CLEANER_LABELS[state.drv]}`);
+  else if (state.st === "wait") parts.push(`starting ${CLEANER_LABELS[state.fan]}\u2026`);
+  // Every speed line up at once is not something the panel does: that is unconnected wires,
+  // which float to a few hundred millivolts and read as active.
+  else if (state.st === "panel" && state.pnl === (1 << CLEANER_LINES.length) - 1) {
+    parts.push("all speed lines read active \u2014 wires disconnected?");
+  }
+  else if (state.st === "panel") parts.push(`the cleaner's own panel is running ${panelSpeeds(state.pnl)}`);
+  else parts.push("off");
+  if (state.rej) parts.push("refused: the panel is running a speed, turn it off on the cleaner first");
+  else if (state.tk && state.st === "panel") parts.push("the panel took over");
+  if (status.last_outcome && status.last_outcome.result === "undelivered") {
+    parts.push("last command never reached the cleaner");
+  }
+  if (pending) parts.push("sending\u2026");
+  if (state.bp === 0) parts.push("PINS WERE NOT FLOATING AT BOOT");
+  note.textContent = parts.join(" \u00b7 ");
+  note.title = `line voltages, mV: low ${state.mv[0]}, medium ${state.mv[1]}, `
+    + `high ${state.mv[2]}, buzzer ${state.mv[3]} (-1: driven by the controller)`;
+  note.className = "cleaner-note"
+    + (!status.online || state.rej || state.bp === 0 ? " alert" : "");
+}
+
+async function refreshCleaner() {
+  try {
+    const response = await fetch(CLEANER);
+    renderCleaner(response.ok ? await response.json() : null);
+  } catch (error) {
+    renderCleaner(null);
+  }
+}
+
+async function sendCleaner(command) {
+  try {
+    const response = await fetch(CLEANER, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(command) });
+    renderCleaner(await response.json());
+  } catch (error) {
+    el("cleanerNote").textContent = "could not reach the service: " + error.message;
+    el("cleanerNote").className = "cleaner-note alert";
+  }
+}
+
+el("cleanerFan").addEventListener("click", (event) => {
+  const fan = event.target.dataset && event.target.dataset.fan;
+  if (fan) sendCleaner({ fan });
+});
+el("cleanerMute").addEventListener("click", (event) => {
+  const mute = event.target.dataset && event.target.dataset.mute;
+  if (mute) sendCleaner({ mute: mute === "true" });
+});
+refreshCleaner();
+setInterval(refreshCleaner, CLEANER_REFRESH_MS);
+
 renderRanges();
 attachHover();
 refreshHistory();
@@ -924,6 +1298,9 @@ setInterval(refreshHistory, HISTORY_REFRESH_MS);
 
 tick();
 setInterval(tick, REFRESH_MS);
+if (REPORTS_BATTERY) {
+  startBatteryReports();
+}
 </script>
 </body>
 </html>
