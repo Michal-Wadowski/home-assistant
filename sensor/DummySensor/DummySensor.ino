@@ -58,6 +58,7 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "Calibration.h"
+#include "Aht2x.h"
 
 // The access point is pinned to channel 1 and ESP-NOW cannot cross channels, so every peer
 // hardcodes this. A mismatch makes every packet vanish with no error anywhere.
@@ -109,6 +110,24 @@ static const float SENSOR_POWER_ON_VALUE_C = 85.0f;
 static const float SENTINEL_DISAGREEMENT_C = 5.0f;
 static const float SENSOR_MIN_VALID_C = -55.0f;
 static const float SENSOR_MAX_VALID_C = 125.0f;
+
+// --- AHT2x humidity sensor -------------------------------------------------------------
+// I2C on two pins with no strapping role. The module carries its own SDA/SCL pull-ups to
+// its VIN, which is why it is powered from 3V3 and never 5V.
+//
+//   3V3 ──── VIN    GND ──── GND    GPIO7 ──── SDA    GPIO6 ──── SCL
+static const uint8_t AHT_SDA_PIN = 7;
+static const uint8_t AHT_SCL_PIN = 6;
+// Reported as one more entry in the sensor list, so the service charts its temperature
+// next to the DS18B20s with no special case; humidity rides along in the same entry.
+static const char AHT_ID[] = "AHT";
+// The datasheet wants 40 ms after power-up before the first command; 100 ms is the margin
+// its reference code uses. Paid once per boot.
+static const uint32_t AHT_POWER_UP_MS = 100;
+static const float AHT_MIN_VALID_C = -40.0f;
+static const float AHT_MAX_VALID_C = 85.0f;
+static const float AHT_MIN_VALID_PERCENT = 0.0f;
+static const float AHT_MAX_VALID_PERCENT = 100.0f;
 
 // --- battery ---------------------------------------------------------------------------
 static const uint8_t BATTERY_ADC_PIN = 3;          // ADC1_CH3
@@ -219,18 +238,12 @@ static const uint8_t BUTTON_PIN = 9;
 static const uint32_t BUTTON_DEBOUNCE_MS = 50;
 static const uint32_t BUTTON_POLL_MS = 5;
 
-// Only paid when a host is actually attached. Standalone the console is never started at
-// all: Serial.begin() brings up the USB Serial/JTAG peripheral, which wants a 48 MHz clock
-// and costs milliamps for every millisecond the node is awake. HWCDC::write() and flush()
-// both return early when the buffer was never allocated, so every Serial call in this file
-// is a safe no-op in that state -- the logging stays readable in the source and costs
-// nothing on a battery.
-static const uint32_t USB_SETTLE_MS = 2000;
-// How long a real boot waits to see a USB host before committing to deep sleep. Paid once
-// per power-on, never on a deep-sleep wake, so it costs a battery node nothing.
-static const uint32_t USB_DETECT_MS = 1500;
-static bool consoleEnabled = false;
-static const int SERIAL_BAUD = 115200;
+// USB is never used by the sketch: no console, no tethered mode. Serial is never begun, and
+// HWCDC::write() and flush() return early when the buffer was never allocated, so every
+// Serial call in this file is a safe no-op -- the logging stays readable in the source and
+// costs nothing. Staying awake for a USB host cost ~20 mA for as long as a cable was in
+// and for two cycles after it came out. To reflash, enter ROM download mode by hand: hold
+// BOOT (GPIO9) while resetting or powering up; the ROM brings up its own USB serial.
 
 OneWire oneWire(ONE_WIRE_PIN);
 DallasTemperature sensors(&oneWire);
@@ -280,6 +293,9 @@ static uint32_t emptyFrames = 0;
 static uint16_t batteryMilliVolts = 0;
 static bool batteryPresent = false;
 static uint8_t omittedFromFrame = 0;
+static Aht2xReading ahtReading = {0.0f, 0.0f};
+static bool ahtValid = false;
+static uint32_t ahtFailures = 0;
 
 // Written by the send callback, which runs in the WiFi task -- hence volatile.
 static volatile bool ackArrived = false;
@@ -486,118 +502,11 @@ void waitForButtonRelease() {
   }
 }
 
-// TETHERED MODE. Light sleep takes the USB peripheral down with it, and on this chip it
-// does not come back on its own -- which cost a reflash to discover: with a host attached
-// the console died at the first sleep and the port never reappeared, leaving no way in
-// except a power cycle. So while USB is physically plugged the node WAITS instead of
-// sleeping. Same timing, same everything else; USB simply stays up, so the console is
-// continuous and the board can always be reflashed. Unplugged, it really sleeps.
-//
-// isPlugged() and not isConnected(): the first means a host is enumerating the device
-// (start-of-frame packets arriving), the second that software on it has opened the port. Plugging in to flash without a terminal running must count as tethered,
-// or the node sleeps and takes the port away again.
-// Sleep takes USB down with it and a sleeping node cannot be flashed, so a genuine
-// power-on pauses briefly to see whether a host turns up. If one does, the node stays awake
-// between cycles for that whole session, which keeps the port alive for flashing and the
-// console readable. On battery nothing is plugged, the pause ends after USB_DETECT_MS, and
-// every cycle after that sleeps.
-//
-// isPlugged() follows USB start-of-frame packets, which only a host sends -- it does not
-// look at VBUS. So a charger, a power bank, or a cell wired to the 5V pin all read as not
-// plugged and the node sleeps normally; only a computer keeps it awake.
-bool tethered() {
-  return consoleEnabled;
-}
-
-void detectHost() {
-  unsigned long until = millis() + USB_DETECT_MS;
-  while (millis() < until) {
-    if (Serial.isPlugged()) {
-      consoleEnabled = true;
-      Serial.begin(SERIAL_BAUD);
-      delay(USB_SETTLE_MS);
-      Serial.printf("\n=== DS18B20 ESP-NOW sensor ===\n");
-      Serial.printf("power-on #%lu, reset reason %d, tx step %u, USB present: staying awake "
-                    "between cycles\n", (unsigned long) bootCount, lastRealResetReason,
-                    txPowerStep);
-      Serial.flush();
-      return;
-    }
-    delay(20);
-  }
-}
-
-// Brings the console up the first time a host is seen, and announces itself then rather
-// than at boot -- by the time anyone is reading, boot is long past.
-// Cycles in a row with no USB host before the node gives up tethered mode. isPlugged()
-// follows the host's start-of-frame packets and can glitch false for a moment, so one
-// miss is not enough -- two cycles is ~20 s of genuinely no host.
-static const uint8_t HOST_GONE_CYCLES = 2;
-static uint8_t hostMissingCycles = 0;
-
-// Leaves tethered mode once the host has gone. Without this it was a latch: a node that
-// once saw a computer waited awake, at ~20 mA, forever after the cable came out -- until a
-// reset, and indistinguishable from outside from a fault. The frame's "t":1 is what showed
-// it: every frame tethered while the only host was long unplugged.
-void releaseConsoleIfUnplugged() {
-  if (!consoleEnabled) {
-    return;
-  }
-  if (Serial.isPlugged()) {
-    hostMissingCycles = 0;
-    return;
-  }
-  if (++hostMissingCycles < HOST_GONE_CYCLES) {
-    return;
-  }
-  hostMissingCycles = 0;
-  Serial.end();
-  consoleEnabled = false;
-}
-
-void enableConsoleIfPlugged() {
-  if (consoleEnabled || !Serial.isPlugged()) {
-    return;
-  }
-  consoleEnabled = true;
-  Serial.begin(SERIAL_BAUD);
-  delay(USB_SETTLE_MS);
-  Serial.printf("\n=== DS18B20 ESP-NOW sensor, %u s duty cycle ===\n", CYCLE_SECONDS);
-  Serial.printf("boot #%lu, reset reason %d, tx step %u of %u, USB plugged: waiting "
-                "instead of sleeping\n", (unsigned long) bootCount, (int) resetReason,
-                txPowerStep, TX_POWER_STEPS - 1);
-  for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
-    char full[FULL_ID_CHARS];
-    romText(slots[index].rom, full, CALIBRATION_ROM_BYTES);
-    Serial.printf("  %s  id=%-16s %s\n", full, slots[index].id,
-                  slots[index].calibration == NULL ? "uncalibrated" : "calibrated");
-  }
-  Serial.flush();
-}
-
 // One light sleep. Light and not deep for two reasons: deep-sleep GPIO wake on the C3 is
 // limited to GPIO0..5 so the BOOT button could never wake it, and deep sleep restarts the
 // program, which would reset the sequence number every cycle and make the service read a
 // counter reset every ten seconds -- destroying the delivery-ratio measurement.
 void lightSleep(uint64_t microseconds, bool allowButtonWake) {
-  if (tethered()) {
-    // Awake wait: the button is polled through it so a press still shortens the cycle.
-    lastWakeReason = "tethered";
-    lastSleepResult = 0;
-    unsigned long waitMs = (unsigned long) (microseconds / 1000ULL);
-    unsigned long startedAt = millis();
-    while (millis() - startedAt < waitMs) {
-      if (allowButtonWake && digitalRead(BUTTON_PIN) == LOW) {
-        waitForButtonRelease();
-        lastWakeReason = "button";
-        break;
-      }
-      delay(BUTTON_POLL_MS);
-    }
-    lastSleepMs = millis() - startedAt;
-    return;
-  }
-
   // PIN STATES. Light sleep does not turn GPIOs off: output levels are retained and
   // pull-ups stay active, deliberately, because the digital domain must stay powered for
   // GPIO wake. So each pin is left sinking and sourcing nothing. GPIO10 matters most: the
@@ -607,19 +516,8 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
   // required -- it is the wake source, and a released button conducts nothing.
   pinMode(ONE_WIRE_PIN, INPUT);
 
-  // The USB peripheral is always taken down, host attached or not. Leaving it up while a
-  // host was connected seemed kinder for debugging, but light sleep disturbs the peripheral
-  // regardless: the console died at the first sleep and never came back, because nothing
-  // brought it up again. Ending and restarting it costs a re-enumeration per sleep and a
-  // choppy console, which is a great deal better than no console at all. It also wants a
-  // 48 MHz clock, so taking it down is what makes the sleep cheap in the first place.
-  if (consoleEnabled) {
-    Serial.flush();
-    Serial.end();
-  }
   // The crystal is deliberately NOT powered down. It was added speculatively while chasing
-  // a 9 mA sleep current and never shown to help -- and it is only ever reached standalone,
-  // because tethered mode waits instead of sleeping. The first time it actually ran, the
+  // a 9 mA sleep current and never shown to help. The first time it actually ran, the
   // node completed eight cycles and then stopped: no reboot, no frames, simply gone, which
   // is what failing to wake from light sleep looks like. Powering the crystal down lengthens
   // wake-up and, if the wake timer's clock depends on it, can prevent waking at all. Not
@@ -643,9 +541,6 @@ void lightSleep(uint64_t microseconds, bool allowButtonWake) {
     gpio_wakeup_disable((gpio_num_t) BUTTON_PIN);
   }
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-  if (consoleEnabled) {
-    Serial.begin(SERIAL_BAUD);
-  }
 
   awakeSince = millis();
   if (cause == ESP_SLEEP_WAKEUP_GPIO) {
@@ -749,6 +644,20 @@ uint8_t readFrame() {
   return usable;
 }
 
+// Collects the measurement started before the conversion sleep. A sensor that did not
+// answer the start command, or whose frame fails its CRC or range, simply has no entry this
+// cycle -- the same treatment a DS18B20 bad read gets.
+bool readAht(bool started) {
+  ahtValid = started && aht2xRead(AHT_SDA_PIN, AHT_SCL_PIN, &ahtReading)
+             && ahtReading.celsius > AHT_MIN_VALID_C && ahtReading.celsius < AHT_MAX_VALID_C
+             && ahtReading.humidityPercent >= AHT_MIN_VALID_PERCENT
+             && ahtReading.humidityPercent <= AHT_MAX_VALID_PERCENT;
+  if (!ahtValid) {
+    ahtFailures++;
+  }
+  return ahtValid;
+}
+
 // `attempt` is 1 for the first transmission of a reading and counts up for each
 // retransmission, so the frame on air says which attempt it is. The gateway relays every
 // copy it receives, which makes the difference between the two failure modes readable from
@@ -768,16 +677,11 @@ void buildFrame(uint8_t attempt) {
   // brownout, and a boot count that keeps climbing is a node resetting in a loop.
   written += snprintf(framePayload + written, FRAME_BYTES - written,
                       "\"b\":%lu,\"r\":%d,", (unsigned long) bootCount, lastRealResetReason);
-  // How the previous cycle sleep actually went -- milliseconds asleep and the result code
-  // -- and "t":1 if the node is tethered and waiting awake instead. The ~20 mA fault looked
-  // identical from outside whether the chip was awake or asleep with something left on;
-  // these tell the two apart from the frames alone, without a USB host that would itself
-  // keep the node awake. Tethered is the one cheap case: an awake wait IS ~20 mA.
+  // How the previous cycle sleep actually went -- milliseconds asleep and the result code.
+  // The ~20 mA fault looked identical from outside whether the chip was awake or asleep
+  // with something left on; these tell the two apart from the frames alone.
   written += snprintf(framePayload + written, FRAME_BYTES - written,
                       "\"sl\":%lu,\"sr\":%d,", (unsigned long) cycleSleepMs, cycleSleepResult);
-  if (tethered()) {
-    written += snprintf(framePayload + written, FRAME_BYTES - written, "\"t\":1,");
-  }
   if (batteryCutoff) {
     // Ahead of the sensor list, like b and r, so an overflow can never drop it: a reader
     // has to be able to tell "parked to protect the cell" from "stopped transmitting".
@@ -816,6 +720,18 @@ void buildFrame(uint8_t attempt) {
     written += entryLength;
     first = false;
   }
+  if (ahtValid) {
+    char entry[64];
+    int entryLength = snprintf(entry, sizeof(entry), "%s{\"id\":\"%s\",\"t\":%.2f,\"h\":%.1f}",
+                               first ? "" : ",", AHT_ID, ahtReading.celsius,
+                               ahtReading.humidityPercent);
+    if ((size_t) (written + entryLength + 2) > FRAME_BYTES) {
+      omittedFromFrame++;
+    } else {
+      memcpy(framePayload + written, entry, entryLength);
+      written += entryLength;
+    }
+  }
   written += snprintf(framePayload + written, FRAME_BYTES - written, "]}");
   frameLength = (uint8_t) written;
   if (omittedFromFrame > 0 && attempt == 1) {
@@ -837,10 +753,6 @@ void buildFrame(uint8_t attempt) {
 // the cycle's own sleep. The awake figure it prints is therefore an upper bound: backoff
 // sleeps happen inside the window it measures.
 void backoffSleep(uint32_t milliseconds) {
-  if (tethered()) {
-    delay(milliseconds);          // cannot sleep with a host attached; USB would drop
-    return;
-  }
   const char * wakeReason = lastWakeReason;
   unsigned long sleptMs = lastSleepMs;
   unsigned long awakeMs = lastAwakeMs;
@@ -932,6 +844,8 @@ void report() {
                   slot.corrected - slot.raw,
                   slot.calibration == NULL ? "  UNCALIBRATED" : "");
   }
+  Serial.printf("  %-16s %s t=%.2f rh=%.1f%% failures=%lu\n", AHT_ID, ahtValid ? "ok " : "BAD",
+                ahtReading.celsius, ahtReading.humidityPercent, (unsigned long) ahtFailures);
   Serial.flush();
 }
 
@@ -957,22 +871,12 @@ void setup() {
     }
   }
 
-  // The console is NOT decided here. Checking isPlugged() at boot races USB enumeration:
-  // the host has usually not finished when setup() runs, so the check said "standalone",
-  // the console was never started, and a tethered board stayed mute for its whole session.
-  // enableConsoleIfPlugged() is called from the loop instead, so the console appears within
-  // a cycle of a cable going in -- and a battery node never pays a settling delay for a
-  // host that is not there.
-
-  // Only a real boot looks for a host: a deep-sleep wake must go straight back to work, and
-  // USB is not enumerated at that point anyway.
-  if (!wokeFromDeepSleep) {
-    detectHost();
-  }
-
   sensors.begin();
   sensors.setWaitForConversion(false);   // conversions are slept through, never waited on
   bindSensors();
+
+  delay(AHT_POWER_UP_MS);
+  aht2xBegin(AHT_SDA_PIN, AHT_SCL_PIN);
 }
 
 // Decides whether the node should park instead of running a normal cycle, and keeps the
@@ -1022,15 +926,9 @@ bool updateBatteryCutoff() {
 //
 // Deep sleep here, not the light sleep a normal cycle uses: a few uA against roughly a
 // hundred, and there is no RAM worth keeping -- everything that has to survive is already
-// in RTC memory, including the latch that brought us here. Tethered it waits awake instead,
-// because taking USB down would make a node with a flat cell impossible to reflash, which
-// is exactly when you most need to.
+// in RTC memory, including the latch that brought us here.
 void parkUntilRecheck() {
   report();
-  if (tethered()) {
-    delay(CUTOFF_RECHECK_SECONDS * 1000UL);
-    return;
-  }
   pinMode(ONE_WIRE_PIN, INPUT);
   esp_sleep_enable_timer_wakeup((uint64_t) CUTOFF_RECHECK_SECONDS * MICROSECONDS_PER_SECOND);
   esp_deep_sleep_start();          // no return; the chip restarts into setup()
@@ -1038,8 +936,6 @@ void parkUntilRecheck() {
 
 // Ends the cycle.
 //
-// Tethered, it waits awake instead -- deep sleep would drop USB every cycle and there would
-// be no way to flash the board or read the console.
 // Light sleep, not deep. Deep sleep is cheaper per second -- a few uA against roughly a
 // hundred -- but it restarts the program every cycle, and the restart is not free: the
 // bootloader reloads the image, setup() runs again, the calibration self-test runs again,
@@ -1050,12 +946,6 @@ void parkUntilRecheck() {
 // It also means the radio is ready the moment the node wakes rather than being rebuilt
 // each time, which is one fewer thing between a reading and the gateway.
 void sleepUntilNextCycle() {
-  if (tethered()) {
-    // report() has already run for this cycle in loop(); calling it again here printed
-    // every line twice.
-    delay(CYCLE_SECONDS * 1000UL);
-    return;
-  }
   // Nothing sinks or sources through the sleep: the 1-Wire bus has a 4.7k pull-up, so a pin
   // left driving LOW would waste 700 uA -- far more than everything else here put together.
   pinMode(ONE_WIRE_PIN, INPUT);
@@ -1065,10 +955,6 @@ void sleepUntilNextCycle() {
 }
 
 void loop() {
-  // Cheap: one register read until a cable actually appears.
-  releaseConsoleIfUnplugged();
-  enableConsoleIfPlugged();
-
   // One duty cycle per call, in three phases that never overlap. The separation is
   // enforced here rather than assumed: on a scope the conversion and the transmit bursts
   // have to be distinguishable, or a current trace cannot be read at all -- and a failed
@@ -1095,13 +981,19 @@ void loop() {
     for (uint8_t index = 0; index < SENSOR_COUNT; index++) {
       slots[index].valid = false;
     }
+    ahtValid = false;
   } else {
     // One broadcast converts the whole bus at once, so six sensors cost the same 750 ms as
     // one. Light sleep, not deep: 810 ms at ~130 uA is 0.1 mA*s, and deep sleeping it would
     // mean carrying "a conversion is in flight" across a restart for no measurable gain.
+    // The AHT's 80 ms measurement runs inside the same sleep, so it adds no awake time.
+    const bool ahtStarted = aht2xStart(AHT_SDA_PIN, AHT_SCL_PIN);
     sensors.requestTemperatures();
     lightSleep((uint64_t) (CONVERSION_MS + CONVERSION_MARGIN_MS) * 1000ULL, false);
     usable = readFrame();
+    if (readAht(ahtStarted)) {
+      usable++;
+    }
   }
 
   // The boundary. Everything the measurement needed is now parked before any RF starts:
