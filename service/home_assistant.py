@@ -50,6 +50,7 @@ HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NO
 """
 
 import json
+import math
 import os
 import sys
 import threading
@@ -106,6 +107,24 @@ IMPLAUSIBLE_ABOVE_C = 130.0
 # or unwired, not a battery.
 BATTERY_MIN_VOLTS = 2.0
 BATTERY_MAX_VOLTS = 4.6
+
+# Relative humidity, carried as "h" on a sensor entry (the node's AHT2x). The sensor itself
+# clamps to this range, so anything outside is a corrupt frame, not air.
+HUMIDITY_MIN_PERCENT = 0.0
+HUMIDITY_MAX_PERCENT = 100.0
+DECIMALS_HUMIDITY = 1
+
+# Magnus approximation of saturation vapour pressure over water (Sonntag 1990 constants),
+# within 0.1 % from -45 to 60 C. Absolute humidity is derived from it at
+# serve time, from the temperature and RH the same sensor measured in the same frame --
+# never from another probe, which would be different air.
+MAGNUS_HPA = 6.112
+MAGNUS_A = 17.62
+MAGNUS_B_C = 243.12
+# Absolute humidity in g/m3 from vapour pressure in hPa: 100 * M_water / R = 216.7 g*K/(m3*hPa).
+VAPOUR_G_K_PER_M3_HPA = 216.7
+KELVIN_OFFSET = 273.15
+DECIMALS_ABSOLUTE_HUMIDITY = 2
 
 # Copies of one reading never outnumber the retry ladder, so a short lookback is enough to
 # recognise a retransmission of something already stored without ever matching a sequence
@@ -475,6 +494,21 @@ def plausible_celsius(value):
     return IMPLAUSIBLE_BELOW_C <= value <= IMPLAUSIBLE_ABOVE_C
 
 
+def plausible_humidity(value):
+    if not isinstance(value, (int, float)):
+        return False
+    return HUMIDITY_MIN_PERCENT <= value <= HUMIDITY_MAX_PERCENT
+
+
+def saturation_hpa(celsius):
+    return MAGNUS_HPA * math.exp(MAGNUS_A * celsius / (MAGNUS_B_C + celsius))
+
+
+def absolute_humidity_g_m3(celsius, humidity_percent):
+    vapour_hpa = humidity_percent / HUMIDITY_MAX_PERCENT * saturation_hpa(celsius)
+    return VAPOUR_G_K_PER_M3_HPA * vapour_hpa / (KELVIN_OFFSET + celsius)
+
+
 def plausible_volts(value):
     if not isinstance(value, (int, float)):
         return False
@@ -495,11 +529,15 @@ def reading_from_packet(packet):
         return None
     payload = packet.get("json")
     temperatures = {}
+    humidity = {}
     for sensor in readings_in(payload):
         identifier = sensor.get("id")
-        if not isinstance(identifier, str) or not plausible_celsius(sensor.get("t")):
+        if not isinstance(identifier, str):
             continue
-        temperatures[identifier] = float(sensor["t"])
+        if plausible_humidity(sensor.get("h")):
+            humidity[identifier] = float(sensor["h"])
+        if plausible_celsius(sensor.get("t")):
+            temperatures[identifier] = float(sensor["t"])
     volts = payload.get("v") if isinstance(payload, dict) else None
     volts = float(volts) if plausible_volts(volts) else None
     dust = dust_in(payload)
@@ -507,9 +545,12 @@ def reading_from_packet(packet):
     charger_cut = payload.get("chg") if isinstance(payload, dict) else None
     if charger_cut not in (0, 1):
         charger_cut = None
-    if not temperatures and volts is None and dust is None and charger_cut is None:
+    if (not temperatures and not humidity and volts is None and dust is None
+            and charger_cut is None):
         return None
     reading = {"ts": float(timestamp), "t": temperatures, "copies": 1}
+    if humidity:
+        reading["h"] = humidity
     if dust is not None:
         reading["pm"] = dust
     if charger_cut is not None:
@@ -829,6 +870,8 @@ class ReadingStore:
                         if reading["ts"] >= start
                         and (source is None or reading.get("src") == source)]
         sensors = {}
+        humidity = {}
+        absolute_humidity = {}
         battery = {}
         dust = {}
         tablet = {}
@@ -848,6 +891,13 @@ class ReadingStore:
                                  calibrate_pm(channel, value))
             for identifier, celsius in reading.get("t", {}).items():
                 self._accumulate(sensors.setdefault(identifier, {}), slot, celsius)
+            for identifier, percent in reading.get("h", {}).items():
+                self._accumulate(humidity.setdefault(identifier, {}), slot, percent)
+                celsius = reading.get("t", {}).get(identifier)
+                if celsius is None:
+                    continue
+                self._accumulate(absolute_humidity.setdefault(identifier, {}), slot,
+                                 absolute_humidity_g_m3(celsius, percent))
             if "v" in reading:
                 self._accumulate(battery, slot, reading["v"])
 
@@ -860,6 +910,10 @@ class ReadingStore:
             "readings": len(selected),
             "sensors": {identifier: self._finish(buckets, DECIMALS_CELSIUS)
                         for identifier, buckets in sorted(sensors.items())},
+            "humidity": {identifier: self._finish(buckets, DECIMALS_HUMIDITY)
+                         for identifier, buckets in sorted(humidity.items())},
+            "absolute_humidity": {identifier: self._finish(buckets, DECIMALS_ABSOLUTE_HUMIDITY)
+                                  for identifier, buckets in sorted(absolute_humidity.items())},
             "battery": self._finish(battery, DECIMALS_VOLTS),
             "dust": {channel: self._finish(buckets, DECIMALS_DUST)
                      for channel, buckets in sorted(dust.items())},

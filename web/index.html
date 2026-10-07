@@ -23,6 +23,8 @@
     /* Dust. PM2.5 is the headline figure, so it gets the strongest hue. */
     --series-pm1: #2dd4bf; --series-pm25: #facc15; --series-pm10: #f472b6;
     --series-tab: #38bdf8;
+    --series-h: #67e8f9;
+    --series-ah: #fcd34d;
     --series-att: #93c5fd;
   }
   html { color-scheme: dark; }
@@ -66,6 +68,8 @@
      which line needs no explaining. */
   .chart .axis-battery { fill: var(--series-b); }
   .chart .axis-quality { fill: var(--series-ok); }
+  .chart .axis-humidity { fill: var(--series-h); }
+  .chart .axis-absolute { fill: var(--series-ah); }
   .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
@@ -78,6 +82,8 @@
   .series-ok { stroke: var(--series-ok); fill: var(--series-ok); }
   .series-pm1 { stroke: var(--series-pm1); fill: var(--series-pm1); }
   .series-tab { stroke: var(--series-tab); fill: var(--series-tab); }
+  .series-h { stroke: var(--series-h); fill: var(--series-h); }
+  .series-ah { stroke: var(--series-ah); fill: var(--series-ah); }
   .series-pm25 { stroke: var(--series-pm25); fill: var(--series-pm25); }
   .series-pm10 { stroke: var(--series-pm10); fill: var(--series-pm10); }
   .series-out { stroke: var(--series-out); fill: var(--series-out); }
@@ -215,6 +221,9 @@
 <div class="legend" id="legend"></div>
 <svg class="chart" id="tempChart" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMid meet"
      role="img" aria-label="Temperature history"></svg>
+<div class="legend" id="humidityLegend"></div>
+<svg class="chart" id="humidityChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
+     role="img" aria-label="Humidity history"></svg>
 <div class="legend" id="batteryLegend"></div>
 <svg class="chart" id="batteryChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
      role="img" aria-label="Battery voltage and link quality history"></svg>
@@ -559,6 +568,7 @@ const AVERAGE_SAMPLES = 5;
 const SENSOR_NAMES = {
   "1A539D": "outside",
   "C77FCF": "inside",
+  "AHT": "bedroom",
 };
 
 // {id: {mean, count}} over the last AVERAGE_SAMPLES readings each sensor appears in.
@@ -813,6 +823,18 @@ function holdSensors(current, now) {
   return shown.concat(current.filter((sensor) => !lastSeenSensors.has(sensor.id)));
 }
 
+// Only sensors that measure humidity carry "h"; the DS18B20s get no card for it.
+function humidityCard(sensor) {
+  if (typeof sensor.h !== "number") return "";
+  return `<div class="card"><div class="label">${nameOf(sensor.id)} humidity `
+       + `<span class="mac muted">${sensor.id}</span></div>`
+       + `<div class="value">${sensor.h.toFixed(HUMIDITY_DECIMALS)} %</div>`
+       + `<div class="note">relative humidity, latest reading</div>`
+       + (sensor.heldSeconds !== undefined
+          ? `<div class="note alert">last reading ${sensor.heldSeconds} s ago</div>` : "")
+       + `</div>`;
+}
+
 function renderSensors(packet, mac, averages) {
   const grid = el("sensorCards");
   const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
@@ -862,7 +884,8 @@ function renderSensors(packet, mac, averages) {
          + `<span class="mac muted">${sensor.id}</span></div>`
          + `<div class="value">${primary.toFixed(2)} \u00b0C</div>`
          + `<div class="note">${primaryNote}</div>`
-         + `<div class="note${isAlert ? " alert" : ""}">${parts.join(" \u00b7 ")}</div></div>`;
+         + `<div class="note${isAlert ? " alert" : ""}">${parts.join(" \u00b7 ")}</div></div>`
+         + humidityCard(sensor);
   }).join("");
 }
 
@@ -893,7 +916,8 @@ const RANGES = [{ label: "1 h", hours: 1 }, { label: "6 h", hours: 6 },
 const DEFAULT_RANGE_HOURS = 24;
 // The node reports every 10 s, so redrawing a day faster than that shows nothing new.
 const HISTORY_REFRESH_MS = 15000;
-// A run of buckets is broken when the spacing exceeds this many bucket widths. Below
+// A run of buckets is broken when the spacing exceeds this many bucket widths (or this many
+// of the trace's own reporting intervals, when those are longer). Below
 // it, one late frame would shatter the line into fragments; above it, a real outage
 // would be drawn straight across as though the temperature had been measured.
 const GAP_BUCKETS = 2.5;
@@ -909,6 +933,18 @@ const BATTERY_LINK_HEIGHT = 220;
 const LINK_EXTENT = { low: 0, high: 1 };
 const LINK_SERIES = [{ key: "quality", name: "link quality", className: "series-ok" }];
 const DUST_HEIGHT = 220;
+const HUMIDITY_HEIGHT = 220;
+// Humidity trace keys are prefixed, because the same sensor id already names its
+// temperature trace and the hover readout tells traces apart by key.
+const HUMIDITY_KEY_PREFIX = "h:";
+const HUMIDITY_DECIMALS = 1;
+// Derived by the service from the AHT's own temperature and RH in each frame.
+const ABSOLUTE_KEY_PREFIX = "ah:";
+const ABSOLUTE_DECIMALS = 1;
+const MIN_ABSOLUTE_SPAN_G_M3 = 2;
+// Indoor air drifts a few percent an hour; fitted tighter, the sensor's own noise would
+// fill the panel.
+const MIN_HUMIDITY_SPAN_PERCENT = 5;
 const DUST_SERIES = [
   { key: "pm1", name: "PM1.0", className: "series-pm1" },
   { key: "pm25", name: "PM2.5", className: "series-pm25" },
@@ -959,12 +995,25 @@ function extentOf(traces, minimumSpan) {
   return { low: low - padding, high: high + padding };
 }
 
+// How far apart this trace's points normally are: the bucket width, or the node's own
+// reporting interval when that is longer. Measured against the bucket alone, a node that
+// reports once a minute shattered into single-point runs on the 1 h range, whose buckets
+// are narrower than its interval -- and a one-point path draws nothing, so the trace
+// vanished there while 6 h and 24 h, with buckets wider than a minute, looked fine.
+function gapSecondsOf(points, bucketSeconds) {
+  const steps = points.slice(1).map((point, index) => point.ts - points[index].ts)
+    .sort((a, b) => a - b);
+  const typical = steps.length ? steps[Math.floor(steps.length / 2)] : 0;
+  return Math.max(bucketSeconds, typical) * GAP_BUCKETS;
+}
+
 // A contiguous stretch of buckets, split wherever the data actually stops.
 function runsOf(points, bucketSeconds) {
+  const gapSeconds = gapSecondsOf(points, bucketSeconds);
   const runs = [];
   let run = [];
   points.forEach((point, index) => {
-    if (index > 0 && point.ts - points[index - 1].ts > bucketSeconds * GAP_BUCKETS) {
+    if (index > 0 && point.ts - points[index - 1].ts > gapSeconds) {
       runs.push(run);
       run = [];
     }
@@ -1089,6 +1138,26 @@ function tracesFor() {
   })).filter((trace) => trace.points.length);
 }
 
+function humidityTraces() {
+  const humidity = (history && history.humidity) || {};
+  return Object.keys(humidity).sort().map((identifier) => ({
+    key: HUMIDITY_KEY_PREFIX + identifier,
+    name: `${nameOf(identifier)} humidity`,
+    className: "series-h",
+    points: humidity[identifier],
+  })).filter((trace) => trace.points.length);
+}
+
+function derivedTraces(series, prefix, suffix, className) {
+  const byId = (history && history[series]) || {};
+  return Object.keys(byId).sort().map((identifier) => ({
+    key: prefix + identifier,
+    name: `${nameOf(identifier)} ${suffix}`,
+    className,
+    points: byId[identifier],
+  })).filter((trace) => trace.points.length);
+}
+
 function batteryTrace() {
   const points = (history && history.battery) || [];
   return points.length
@@ -1130,6 +1199,12 @@ function unitOf(key) {
     return { suffix: "%", scale: 100, decimals: 0 };
   }
   if (key === "battery") return { suffix: " V", scale: 1, decimals: VOLT_DECIMALS };
+  if (key === "absolute" || key.startsWith(ABSOLUTE_KEY_PREFIX)) {
+    return { suffix: " g/m\u00b3", scale: 1, decimals: ABSOLUTE_DECIMALS };
+  }
+  if (key === "humidity" || key.startsWith(HUMIDITY_KEY_PREFIX)) {
+    return { suffix: " %", scale: 1, decimals: HUMIDITY_DECIMALS };
+  }
   return { suffix: " \u00b0C", scale: 1, decimals: TEMP_DECIMALS };
 }
 
@@ -1146,6 +1221,9 @@ function panels() {
   const battery = batteryTrace();
   const link = linkTraces();
   const dust = dustTraces();
+  const humidity = humidityTraces();
+  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX,
+                                 "absolute humidity", "series-ah");
   return [
     { svgId: "tempChart", legendId: "legend", height: TEMP_HEIGHT,
       empty: "no temperatures recorded yet",
@@ -1162,6 +1240,17 @@ function panels() {
         { key: "battery", traces: battery, extent: extentOf(battery, MIN_BATTERY_SPAN_V) },
         // The tablet's battery is a percentage too, so it shares the right-hand axis.
         { key: "quality", traces: link.concat(tabletTrace()), extent: LINK_EXTENT },
+      ] },
+    { svgId: "humidityChart", legendId: "humidityLegend", height: HUMIDITY_HEIGHT,
+      empty: "no humidity readings yet",
+      note: humidity.length ? "" : "no humidity readings yet",
+      groups: [
+        { key: "humidity", traces: humidity,
+          extent: extentOf(humidity, MIN_HUMIDITY_SPAN_PERCENT) },
+        // RH swings with temperature at constant moisture; this does not, so a rise on it
+        // is water actually added to the room.
+        { key: "absolute", traces: absolute,
+          extent: extentOf(absolute, MIN_ABSOLUTE_SPAN_G_M3) },
       ] },
     { svgId: "dustChart", legendId: "dustLegend", height: DUST_HEIGHT,
       empty: "no dust readings yet",
@@ -1205,7 +1294,7 @@ function nearestAt(ts) {
     trace.points.forEach((point) => {
       if (!best || Math.abs(point.ts - ts) < Math.abs(best.ts - ts)) best = point;
     });
-    if (best && Math.abs(best.ts - ts) <= history.bucket_seconds * GAP_BUCKETS) {
+    if (best && Math.abs(best.ts - ts) <= gapSecondsOf(trace.points, history.bucket_seconds)) {
       rows.push({ trace, point: best });
     }
   });
@@ -1238,7 +1327,7 @@ function drawHover(ts, rows) {
 }
 
 function attachHover() {
-  ["tempChart", "batteryChart", "dustChart"].forEach((svgId) => {
+  ["tempChart", "humidityChart", "batteryChart", "dustChart"].forEach((svgId) => {
     const svg = el(svgId);
     svg.onpointermove = (event) => {
       if (!history) return;
