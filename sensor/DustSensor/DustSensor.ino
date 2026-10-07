@@ -27,6 +27,11 @@
 // driven HIGH -- never LOW. GPIO5 is not a strapping pin and stays high-impedance through
 // boot, so the charger stays on across resets and flashing.
 //
+// AHT10, on I2C: SDA GPIO12 (D6), SCL GPIO14 (D5), powered from 3V3 -- the bare part is
+// rated to 3.6 V and the module's pull-ups go to its VIN. The usual GPIO4/5 I2C pins are
+// taken by the 1-Wire bus and the charger, and GPIO0/2/15 are strapping pins. Its reading
+// rides in the "s" list as one more entry, with humidity as "h".
+//
 // FLASHING. PMS TX drives the ESP8266's RX, which is also the pin esptool talks through.
 // Disconnect PMS TX (or its power) before flashing, or the upload fails with sync errors.
 //
@@ -50,6 +55,7 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "Calibration.h"
+#include "Aht10.h"
 
 extern "C" {
 #include <espnow.h>
@@ -128,6 +134,17 @@ static const float SENSOR_POWER_ON_VALUE_C = 85.0f;
 static const float SENTINEL_DISAGREEMENT_C = 5.0f;
 static const size_t SENSOR_JSON_BYTES = 200;
 
+// --- AHT10 -----------------------------------------------------------------------------
+static const uint8_t AHT_SDA_PIN = 12;
+static const uint8_t AHT_SCL_PIN = 14;
+// Distinct from the temperature node's "AHT": the service merges sensors by id across
+// nodes, so a shared id would average two rooms into one line.
+static const char AHT_ID[] = "AHT10";
+static const float AHT_MIN_VALID_C = -40.0f;
+static const float AHT_MAX_VALID_C = 85.0f;
+static const float AHT_MIN_VALID_PERCENT = 0.0f;
+static const float AHT_MAX_VALID_PERCENT = 100.0f;
+
 // --- calibration -----------------------------------------------------------------------
 // Carried over from home-manager's application.yml (dust-sensor.sensorProperties): scale 1,
 // offset -6 ug/m3 on all three channels. The raw values go out too, so a better
@@ -183,6 +200,13 @@ static bool scanned = false;
 // reading carries the same numbers even if a newer conversion finishes during a backoff.
 static char frameSensors[SENSOR_JSON_BYTES] = "";
 static uint32_t invalidReadings = 0;
+
+static bool ahtPresent = false;
+static bool ahtMeasuring = false;
+static unsigned long ahtStartedAt = 0;
+static Aht10Reading ahtReading = {0.0f, 0.0f};
+static bool ahtValid = false;
+static uint32_t ahtFailures = 0;
 
 // The charger pin: true while it is driven HIGH (charger cut off).
 static bool chargerCut = false;
@@ -436,8 +460,38 @@ void readConversion() {
   }
 }
 
+// Starts an AHT10 measurement alongside the DS18B20 conversion. A sensor absent at boot is
+// looked for again every cycle, so plugging one in needs no reset.
+void startAht(unsigned long now) {
+  if (!ahtPresent) {
+    ahtPresent = aht10Begin(AHT_SDA_PIN, AHT_SCL_PIN);
+  }
+  ahtMeasuring = ahtPresent && aht10Start();
+  ahtStartedAt = now;
+  if (!ahtMeasuring) {
+    ahtValid = false;
+    ahtPresent = false;
+    ahtFailures++;
+  }
+}
+
+void serviceAht(unsigned long now) {
+  if (!ahtMeasuring || now - ahtStartedAt < AHT10_MEASURE_MS) {
+    return;
+  }
+  ahtMeasuring = false;
+  ahtValid = aht10Read(&ahtReading)
+             && ahtReading.celsius > AHT_MIN_VALID_C && ahtReading.celsius < AHT_MAX_VALID_C
+             && ahtReading.humidityPercent >= AHT_MIN_VALID_PERCENT
+             && ahtReading.humidityPercent <= AHT_MAX_VALID_PERCENT;
+  if (!ahtValid) {
+    ahtFailures++;
+  }
+}
+
 // Starts a conversion; rescans first when due. Called when a cycle closes.
 void startConversion(unsigned long now) {
+  startAht(now);
   if (!scanned || now - lastScanAt >= BUS_RESCAN_MS) {
     scanBus(now);
   }
@@ -486,6 +540,15 @@ void snapshotSensors() {
     memcpy(frameSensors + written, entry, length + 1);
     written += length;
     first = false;
+  }
+  if (ahtValid) {
+    char entry[64];
+    int length = snprintf(entry, sizeof(entry), "%s{\"id\":\"%s\",\"t\":%.2f,\"h\":%.1f}",
+                          first ? "" : ",", AHT_ID, ahtReading.celsius,
+                          ahtReading.humidityPercent);
+    if (written + length + 1 < (int) SENSOR_JSON_BYTES) {
+      memcpy(frameSensors + written, entry, length + 1);
+    }
   }
 }
 
@@ -545,10 +608,12 @@ void finishReading(bool ok) {
     failedFrames++;
   }
   Serial.printf("seq=%lu %s after %u attempt(s), pms frames=%lu errors=%lu, ch=%u, "
-                "charger %s, ds18b20=%u\n", (unsigned long) sequence,
-                ok ? "delivered" : "FAILED", attempt, (unsigned long) pmsFramesTotal,
-                (unsigned long) pmsChecksumErrors, wifi_get_channel(),
-                chargerCut ? "CUT" : "on", sensorCount);
+                "charger %s, ds18b20=%u, aht10 %s %.2fC %.1f%% failures=%lu\n",
+                (unsigned long) sequence, ok ? "delivered" : "FAILED", attempt,
+                (unsigned long) pmsFramesTotal, (unsigned long) pmsChecksumErrors,
+                wifi_get_channel(), chargerCut ? "CUT" : "on", sensorCount,
+                ahtValid ? "ok" : (ahtPresent ? "BAD" : "absent"), ahtReading.celsius,
+                ahtReading.humidityPercent, (unsigned long) ahtFailures);
   sequence++;                  // resolved either way; a lost reading leaves a real gap
   txState = TX_IDLE;
 }
@@ -631,6 +696,7 @@ void loop() {
   unsigned long now = millis();
   serviceCharger(now);
   serviceTemperature(now);
+  serviceAht(now);
 
   if (txState == TX_IDLE && now - cycleStartedAt >= CYCLE_MS) {
     cycleStartedAt += CYCLE_MS;
