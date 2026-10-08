@@ -10,3 +10,6 @@ __pycache__/
 
 # WiFi credentials for the sketches
 sensor/*/Secrets.h
+
+# Airly API key, mounted into the service as a Docker secret
+airly/

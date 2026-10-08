@@ -489,7 +489,7 @@ async function tick() {
   tickRunning = true;
   try {
     const [sourcesResponse, latestResponse, gatewaysResponse, linkResponse, dustResponse,
-           tabletResponse] =
+           tabletResponse, airlyResponse] =
       await Promise.all([
         fetch(`${ESPNOW}/sources?window=${WINDOW_SECONDS}`),
         fetch(`${ESPNOW}/latest`),
@@ -498,6 +498,7 @@ async function tick() {
         fetch(`${LINK}?window=${WINDOW_SECONDS}&src=${SENSOR}`),
         fetch(`${DUST_LATEST}?src=${DUST_NODE}`),
         fetch(TABLET),
+        fetch(AIRLY),
       ]);
     if (!sourcesResponse.ok) throw new Error("espnow /sources HTTP " + sourcesResponse.status);
     const sources = (await sourcesResponse.json()).sources;
@@ -506,6 +507,7 @@ async function tick() {
     const link = linkResponse.ok ? await linkResponse.json() : null;
     const dustLatest = dustResponse.ok ? (await dustResponse.json()).latest : null;
     const tabletStatus = tabletResponse.ok ? await tabletResponse.json() : null;
+    const airlyStatus = airlyResponse.ok ? await airlyResponse.json() : null;
 
     // Prefer the configured sensor; fall back to any single source that is transmitting,
     // so the page is still useful if the MAC differs from what was hardcoded.
@@ -543,7 +545,8 @@ async function tick() {
     }
     const allSensors = holdSensors(
       (packet && packet.json ? sensorsIn(packet.json) : []).concat(dustSensors), Date.now());
-    renderPlaces(allSensors, averages, dustRow(latest[DUST_NODE], dustLatest));
+    renderPlaces(allSensors, averages, { dust: dustRow(latest[DUST_NODE], dustLatest),
+                                         airly: airlyRow(airlyStatus) });
     renderBattery(packet);
     renderDustNode(sources[DUST_NODE], latest[DUST_NODE]);
     renderTablet(tabletStatus);
@@ -626,7 +629,7 @@ const RETIRED_SENSORS = new Set(["C77FCF", "941689"]);
 // Humidity comes from the named sensor, and absolute humidity from that sensor's own
 // temperature, never another probe's. A sensor in no place still gets a tile of its own.
 const PLACES = [
-  { name: "outside", temperatures: ["1A539D"], className: "series-0" },
+  { name: "outside", temperatures: ["1A539D"], airly: true, className: "series-0" },
   { name: "bedroom", temperatures: ["AHT"], humidity: "AHT", className: "series-1" },
   { name: "living room", temperatures: ["AHT10"], humidity: "AHT10", dust: true,
     className: "series-2" },
@@ -766,6 +769,25 @@ function dustRow(packet, calibrated) {
   return placeRow("PM2.5", `${pm25} \u00b5g/m\u00b3`, colour,
                   `${label} \u00b7 PM1 ${pm1} \u00b7 PM10 ${pm10} (${label10})`
                   + (stale ? ` \u00b7 ${age.toFixed(0)} s old` : ""), stale);
+}
+
+// The outside tile's PM line, from Airly -- the public outdoor network, not a sensor of
+// ours. Its value is an hourly average, so its age is always shown.
+function airlyRow(status) {
+  const latest = status && status.latest;
+  if (!latest || !latest.apm || typeof latest.apm.pm25 !== "number") {
+    return placeRow("PM2.5", "\u2014", "qunknown",
+                    `Airly: ${(status && status.error) || "no data yet"}`, true);
+  }
+  const pm25 = Math.round(latest.apm.pm25);
+  const [, label, colour] = bandOf(PM25_BANDS, pm25);
+  const ageSeconds = Math.max(0, Date.now() / 1000 - latest.ts);
+  const stale = ageSeconds > AIRLY_STALE_SECONDS || Boolean(status.error);
+  const parts = [label];
+  if (typeof latest.apm.pm10 === "number") parts.push(`PM10 ${Math.round(latest.apm.pm10)}`);
+  parts.push(`Airly, ${Math.round(ageSeconds / SECONDS_PER_MINUTE)} min old`);
+  if (status.error) parts.push(status.error);
+  return placeRow("PM2.5", `${pm25} \u00b5g/m\u00b3`, colour, parts.join(" \u00b7 "), stale);
 }
 
 // The dust node's device card: is it transmitting, and is its PMS delivering frames.
@@ -952,7 +974,7 @@ function heldNote(sensor) {
 // One tile per place. The headline temperature is the average of its last few readings --
 // a single DS18B20 conversion carries 0.0625 C of quantisation and the odd noisy read --
 // with the instantaneous value beside it, for watching it move.
-function placeTile(place, byId, averages, dustLine) {
+function placeTile(place, byId, averages, extraLines) {
   const readings = place.temperatures.map((id) => byId.get(id))
     .filter((sensor) => sensor && typeof sensor.t === "number");
   const headline = readings[0];
@@ -983,14 +1005,15 @@ function placeTile(place, byId, averages, dustLine) {
   readings.slice(1).forEach((sensor) => rows.push(
     placeRow(sensor.id, `${sensor.t.toFixed(2)} \u00b0C`, "", heldNote(sensor),
              !!heldNote(sensor))));
-  if (place.dust) rows.push(dustLine);
+  if (place.dust) rows.push(extraLines.dust);
+  if (place.airly) rows.push(extraLines.airly);
 
   const ids = place.temperatures.filter((id) => byId.has(id)).join(" \u00b7 ");
   return `<div class="card"><div class="label">${place.name} `
        + `<span class="mac muted">${ids}</span></div>${body}${rows.join("")}</div>`;
 }
 
-function renderPlaces(sensors, averages, dustLine) {
+function renderPlaces(sensors, averages, extraLines) {
   sensors = sensors.filter((sensor) => !RETIRED_SENSORS.has(sensor.id));
   const byId = new Map(sensors.map((sensor) => [sensor.id, sensor]));
   const placed = new Set(PLACES.flatMap((place) =>
@@ -1000,7 +1023,7 @@ function renderPlaces(sensors, averages, dustLine) {
     humidity: typeof sensor.h === "number" ? sensor.id : undefined,
   }));
   el("placeCards").innerHTML = PLACES.concat(unplaced)
-    .map((place) => placeTile(place, byId, averages, dustLine)).join("");
+    .map((place) => placeTile(place, byId, averages, extraLines)).join("");
 }
 
 // ---------------------------------------------------------------------------------
@@ -1020,6 +1043,10 @@ const LINK = "/home-assistant/link";
 // chart gets, so the card and the curve always agree.
 const DUST_LATEST = "/home-assistant/dust/latest";
 const TABLET = "/home-assistant/tablet";
+const AIRLY = "/home-assistant/airly";
+// Airly's own value is an hourly average refreshed about hourly; past this it has stopped.
+const AIRLY_STALE_SECONDS = 2 * 3600;
+const SECONDS_PER_MINUTE = 60;
 // Only the kiosk reports its battery. Any browser can read its OWN battery, so without an
 // explicit opt-in a laptop opening this page would start steering the tablet's charger.
 // The kiosk's start URL carries ?tablet=1.
@@ -1051,6 +1078,7 @@ const HUMIDITY_HEIGHT = 220;
 // Humidity trace keys are prefixed, because the same sensor id already names its
 // temperature trace and the hover readout tells traces apart by key.
 const HUMIDITY_KEY_PREFIX = "h:";
+const OUTDOOR_KEY_PREFIX = "out:";
 const HUMIDITY_DECIMALS = 1;
 // Derived by the service from the AHT's own temperature and RH in each frame.
 const ABSOLUTE_KEY_PREFIX = "ah:";
@@ -1294,6 +1322,18 @@ function dustTraces() {
     .filter((trace) => trace.points.length);
 }
 
+// Airly's outdoor PM on the same axis: the same colour per fraction, dashed for outdoors,
+// so indoor against outdoor reads straight off the chart.
+function outdoorDustTraces() {
+  const outdoor = (history && history.outdoor_dust) || {};
+  return DUST_SERIES
+    .map((series) => ({ key: OUTDOOR_KEY_PREFIX + series.key,
+                        name: `out ${series.name}`,
+                        className: `${series.className} dashed`,
+                        points: outdoor[series.key] || [] }))
+    .filter((trace) => trace.points.length);
+}
+
 function dustExtent(traces) {
   const fitted = extentOf(traces, MIN_DUST_SPAN_UG);
   return { low: 0, high: Math.max(fitted ? fitted.high : 0, MIN_DUST_SPAN_UG) };
@@ -1315,7 +1355,8 @@ function linkTraces() {
 // Percent for anything on the link panel, volts for the battery, degrees for the rest.
 function unitOf(key) {
   if (key === "tablet") return { suffix: "%", scale: 100, decimals: 0 };
-  if (key === "dust" || DUST_SERIES.some((series) => series.key === key)) {
+  if (key === "dust" || key.startsWith(OUTDOOR_KEY_PREFIX)
+      || DUST_SERIES.some((series) => series.key === key)) {
     return { suffix: " \u00b5g/m\u00b3", scale: 1, decimals: 0 };
   }
   if (LINK_SERIES.some((series) => series.key === key)) {
@@ -1343,7 +1384,7 @@ function panels() {
   const temperatures = tracesFor();
   const battery = batteryTrace();
   const link = linkTraces();
-  const dust = dustTraces();
+  const dust = dustTraces().concat(outdoorDustTraces());
   const humidity = humidityTraces();
   const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "abs.")
     .map((trace) => ({ ...trace, className: `${placeClassOf(trace.key

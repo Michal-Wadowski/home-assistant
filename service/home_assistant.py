@@ -27,6 +27,7 @@ like the nginx route:
     GET  /dust/latest[?src=<mac>]                       newest dust, calibrated -> 200
     POST /tablet  {"level": 0-100, "charging": bool}    tablet battery   -> 200 JSON
     GET  /tablet                                        charger status   -> 200 JSON
+    GET  /airly                                         outdoor PM, poll state -> 200
     POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool}  -> 202 JSON
     GET  /cleaner                                       air cleaner state -> 200 JSON
     POST /fan {"power": 0-22, "swing": 0-120, "offset": -60-60}  fan settings -> 200 JSON
@@ -49,6 +50,7 @@ HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NO
 (The fan keeps its state in HA_DATA_DIR/fan.json.)
 """
 
+import bisect
 import json
 import math
 import os
@@ -185,6 +187,21 @@ MAX_POST_BYTES = 4096
 PERCENT_SCALE = 100.0
 # Tablet reports are stored as readings under this source name rather than a MAC.
 TABLET_SOURCE = "tablet"
+
+# Airly, the public outdoor air-quality network. Its readings are stored as their own
+# source with their own key ("apm"), never merged into "pm": the PMS indoors is corrected
+# server-side and Airly is not, and one line averaging indoor with outdoor air would
+# describe neither.
+AIRLY_SOURCE = "airly"
+AIRLY_API = "https://airapi.airly.eu/v2/measurements"
+# The free key allows about a hundred requests a day and Airly itself only refreshes
+# about hourly, so every 15 minutes is 96 a day, fresh enough, and inside the quota.
+AIRLY_POLL_SECONDS = 15 * 60
+AIRLY_RETRY_SECONDS = 60
+AIRLY_TIMEOUT_SECONDS = 20
+AIRLY_CHANNELS = {"PM1": "pm1", "PM25": "pm25", "PM10": "pm10"}
+AIRLY_CAQI_INDEX = "AIRLY_CAQI"
+DEFAULT_AIRLY_KEY_FILE = "/run/secrets/airly_api_key"
 CHARGER_TICK_SECONDS = 30
 # How long after a send the node's frames may still show the old pin state before that
 # counts as a disagreement: relay (~2 s) plus a node cycle (10 s), with margin.
@@ -744,6 +761,22 @@ class ReadingStore:
         # merge becomes durable without ever rewriting the file in place.
         self.persistence.append(stored)
 
+    def add_in_order(self, reading):
+        """Inserts a reading at its place in time; for sources that report history late."""
+        with self.lock:
+            stamps = [existing["ts"] for existing in self.readings]
+            self.readings.insert(bisect.bisect_right(stamps, reading["ts"]), reading)
+            self.total_recorded += 1
+            self._trim(time.time())
+        self.persistence.append(reading)
+
+    def latest_ts(self, source):
+        with self.lock:
+            for reading in reversed(self.readings):
+                if reading.get("src") == source:
+                    return reading["ts"]
+        return None
+
     def maybe_compact(self):
         if not self.persistence.oversized():
             return
@@ -874,6 +907,7 @@ class ReadingStore:
         absolute_humidity = {}
         battery = {}
         dust = {}
+        outdoor_dust = {}
         tablet = {}
         link = {}
         # Walked in order, per node, so a sequence gap is attributed to the bucket that
@@ -886,6 +920,8 @@ class ReadingStore:
                 self._accumulate_link(link, slot, reading, expected_step)
             if "tb" in reading:
                 self._accumulate(tablet, slot, reading["tb"])
+            for channel, value in reading.get("apm", {}).items():
+                self._accumulate(outdoor_dust.setdefault(channel, {}), slot, value)
             for channel, value in reading.get("pm", {}).items():
                 self._accumulate(dust.setdefault(channel, {}), slot,
                                  calibrate_pm(channel, value))
@@ -917,6 +953,8 @@ class ReadingStore:
             "battery": self._finish(battery, DECIMALS_VOLTS),
             "dust": {channel: self._finish(buckets, DECIMALS_DUST)
                      for channel, buckets in sorted(dust.items())},
+            "outdoor_dust": {channel: self._finish(buckets, DECIMALS_DUST)
+                             for channel, buckets in sorted(outdoor_dust.items())},
             # Fraction 0..1, so it shares the percent axis with link quality.
             "tablet": self._finish(tablet, RATIO_DECIMALS),
             "link": self._finish_link(link),
@@ -1626,6 +1664,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
                 self._first(params, "src"))})
         if route == "/tablet":
             return self._send_json(200, self.charger.status())
+        if route == "/airly":
+            return self._send_json(200, self.airly.status())
         if route == "/cleaner":
             return self._send_json(200, self.cleaner.status())
         if route == "/fan":
@@ -1811,6 +1851,128 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             log("%s %s" % (self.address_string(), message_format % args))
 
 
+def airly_timestamp(text):
+    """Epoch seconds from Airly's ISO time ("2026-10-08T07:00:00.000Z"), or None."""
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def airly_reading(period):
+    """A stored reading from one Airly period (current or one hour of history), or None.
+
+    Stamped at the END of the period: an hourly average is what the air was over the hour
+    up to then, and stamping the start would draw every value an hour early.
+    """
+    if not isinstance(period, dict):
+        return None
+    timestamp = airly_timestamp(period.get("tillDateTime"))
+    values = {entry.get("name"): entry.get("value") for entry in period.get("values") or []
+              if isinstance(entry, dict)}
+    dust = {channel: float(values[name]) for name, channel in AIRLY_CHANNELS.items()
+            if isinstance(values.get(name), (int, float)) and 0 <= values[name] <= PM_MAX_UG}
+    if timestamp is None or not dust:
+        return None
+    reading = {"ts": timestamp, "t": {}, "src": AIRLY_SOURCE, "copies": 1, "apm": dust}
+    for index in period.get("indexes") or []:
+        if isinstance(index, dict) and index.get("name") == AIRLY_CAQI_INDEX \
+                and isinstance(index.get("value"), (int, float)):
+            reading["caqi"] = round(index["value"])
+            reading["caqi_level"] = index.get("level")
+    return reading
+
+
+class AirlyPoller(threading.Thread):
+    """Outdoor PM from Airly, every AIRLY_POLL_SECONDS.
+
+    The station is chosen by installation id, or interpolated by Airly for a point when
+    only coordinates are given. The first poll also stores the 24 hourly averages Airly
+    returns as history, so the day chart has an outdoor line from the start rather than
+    after a day. The API key is read from a Docker secret, never from the environment,
+    where `docker inspect` would show it.
+    """
+
+    def __init__(self, store, key_file, installation_id, latitude, longitude):
+        super().__init__(daemon=True)
+        self.store = store
+        self.key_file = key_file
+        if installation_id:
+            self.url = "%s/installation?%s" % (AIRLY_API, urllib.parse.urlencode(
+                {"installationId": installation_id}))
+        elif latitude and longitude:
+            self.url = "%s/point?%s" % (AIRLY_API, urllib.parse.urlencode(
+                {"lat": latitude, "lng": longitude}))
+        else:
+            self.url = None
+        self.lock = threading.Lock()
+        self.error = None if self.url else "no Airly location configured"
+        self.polled_at = None
+        self.quota_left = None
+
+    def _key(self):
+        try:
+            with open(self.key_file) as handle:
+                return handle.read().strip()
+        except OSError:
+            return None
+
+    def poll(self):
+        key = self._key()
+        if not key:
+            raise RuntimeError("no Airly API key at %s" % self.key_file)
+        request = urllib.request.Request(self.url, headers={
+            "apikey": key, "Accept": "application/json", "Accept-Language": "en"})
+        try:
+            with urllib.request.urlopen(request, timeout=AIRLY_TIMEOUT_SECONDS) as response:
+                document = json.loads(response.read().decode("utf-8"))
+                quota = response.headers.get("X-RateLimit-Remaining-day")
+        except urllib.error.HTTPError as error:
+            raise RuntimeError("Airly answered HTTP %d" % error.code)
+        newest = self.store.latest_ts(AIRLY_SOURCE) or 0.0
+        periods = list(document.get("history") or []) + [document.get("current")]
+        added = 0
+        for period in periods:
+            reading = airly_reading(period)
+            if reading is not None and reading["ts"] > newest:
+                self.store.add_in_order(reading)
+                newest = reading["ts"]
+                added += 1
+        with self.lock:
+            self.polled_at = time.time()
+            self.error = None if added or newest else "Airly returned no PM readings"
+            self.quota_left = int(quota) if quota and quota.isdigit() else None
+        return added
+
+    def run(self):
+        if not self.url:
+            log("airly: disabled, no installation id or coordinates")
+            return
+        while True:
+            try:
+                added = self.poll()
+                log("airly: %d reading(s) stored, %s requests left today"
+                    % (added, self.quota_left))
+                delay = AIRLY_POLL_SECONDS
+            except (OSError, ValueError, RuntimeError) as error:
+                with self.lock:
+                    self.error = str(error)
+                log("airly: %s" % error)
+                delay = AIRLY_POLL_SECONDS if "HTTP 4" in str(error) else AIRLY_RETRY_SECONDS
+            time.sleep(delay)
+
+    def status(self):
+        latest = None
+        with self.store.lock:
+            for reading in reversed(self.store.readings):
+                if reading.get("src") == AIRLY_SOURCE:
+                    latest = dict(reading)
+                    break
+        with self.lock:
+            return {"latest": latest, "error": self.error, "polled_at": self.polled_at,
+                    "quota_left": self.quota_left}
+
+
 def main():
     port = env_int("HA_PORT", DEFAULT_PORT)
     data_dir = env_text("HA_DATA_DIR", DEFAULT_DATA_DIR)
@@ -1842,11 +2004,16 @@ def main():
     charger = ChargerController(store, env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
                                 env_text("HA_CHARGER_NODE", DEFAULT_CHARGER_NODE))
     charger.start()
+    airly = AirlyPoller(store, env_text("HA_AIRLY_KEY_FILE", DEFAULT_AIRLY_KEY_FILE),
+                        env_text("HA_AIRLY_INSTALLATION_ID", ""),
+                        env_text("HA_AIRLY_LAT", ""), env_text("HA_AIRLY_LNG", ""))
+    airly.start()
 
     HomeAssistantHandler.store = store
     HomeAssistantHandler.collector = collector
     HomeAssistantHandler.charger = charger
     HomeAssistantHandler.cleaner = cleaner
+    HomeAssistantHandler.airly = airly
     HomeAssistantHandler.links = links
     HomeAssistantHandler.fan = FanController(data_dir)
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)
