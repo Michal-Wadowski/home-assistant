@@ -30,7 +30,7 @@
   }
   html { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+  body { margin: 0; padding: 10px 16px 16px; background: var(--bg); color: var(--fg);
          font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
   h1 { font-size: 18px; margin: 0 0 2px; }
   .sub { color: var(--muted); margin-bottom: 16px; font-size: 13px; }
@@ -112,6 +112,30 @@
                                                                      transparent 4px 7px); }
   .readout { color: var(--muted); font-size: 12px; min-height: 18px;
              font-variant-numeric: tabular-nums; }
+  /* THE DASHBOARD: the range and all four charts on one screen. Sized to the viewport, the
+     charts taking whatever height is left, so a landscape kiosk -- a Fire HD 8 is about
+     960x600 CSS px -- shows every chart without scrolling; rooms, devices and controls
+     follow below it. Each chart is drawn at its real pixel size (see drawChart), so its
+     text stays 11 px however small the cell gets. */
+  .dashboard { display: flex; flex-direction: column; height: calc(100vh - 26px);
+               min-height: 460px; }
+  .history-bar h1 { margin: 0; white-space: nowrap; }
+  .history-bar { display: flex; align-items: center; gap: 14px; min-height: 30px; }
+  .history-bar .ranges { margin: 0; }
+  .history-bar .readout { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                          white-space: nowrap; }
+  .charts { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr;
+            grid-template-rows: 1fr 1fr; gap: 4px 18px; }
+  .chart-cell { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .chart-cell .legend { margin: 2px 0 0; gap: 4px 12px; font-size: 12px; }
+  .chart-cell .chart { flex: 1; min-height: 0; height: 100%; }
+  /* Portrait or narrow: one chart per row, fixed height, and the page scrolls. */
+  @media (orientation: portrait), (max-width: 760px) {
+    .dashboard { height: auto; min-height: 0; }
+    .charts { grid-template-columns: 1fr; grid-template-rows: none; }
+    .chart-cell .chart { flex: none; height: 220px; }
+    .history-bar .readout { white-space: normal; }
+  }
   /* Air cleaner. The pressed button is what the node is asked to run; a button that is
      pressed but not yet confirmed by the node is outlined only, so a click never looks
      done before the cleaner has actually answered. */
@@ -151,61 +175,43 @@
 </style>
 </head>
 <body>
-<h1>Home Assistant</h1>
-
+<div class="dashboard">
 <div id="banner" class="banner"></div>
 
-<h2>Climate</h2>
+<div class="history-bar">
+  <h1>Home Assistant</h1>
+  <div class="ranges" id="ranges"></div>
+  <div class="readout" id="readout">&nbsp;</div>
+</div>
+<div class="charts" id="charts">
+  <div class="chart-cell">
+    <div class="legend" id="legend"></div>
+    <svg class="chart" id="tempChart" role="img" aria-label="Temperature history"></svg>
+  </div>
+  <div class="chart-cell">
+    <div class="legend" id="humidityLegend"></div>
+    <svg class="chart" id="humidityChart" role="img" aria-label="Humidity history"></svg>
+  </div>
+  <div class="chart-cell">
+    <div class="legend" id="dustLegend"></div>
+    <svg class="chart" id="dustChart" role="img" aria-label="Dust history"></svg>
+  </div>
+  <div class="chart-cell">
+    <div class="legend" id="batteryLegend"></div>
+    <svg class="chart" id="batteryChart" role="img"
+         aria-label="Battery voltage and link quality history"></svg>
+  </div>
+</div>
+</div>
+
+
+
+
+<h2>Rooms</h2>
 <div class="grid" id="placeCards">
   <div class="card"><div class="label">rooms</div>
   <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
 </div>
-
-<h2>Air cleaner</h2>
-<div class="cleaner">
-  <div class="segmented" id="cleanerFan">
-    <button data-fan="off">Off</button><button data-fan="low">Low</button><button
-      data-fan="med">Medium</button><button data-fan="high">High</button>
-  </div>
-  <div class="segmented" id="cleanerMute">
-    <button data-mute="false">Sound</button><button data-mute="true">Mute</button>
-  </div>
-</div>
-<div class="cleaner-note" id="cleanerNote">waiting for the cleaner&hellip;</div>
-
-<h2>Fan</h2>
-<div class="fan">
-  <label for="fanPower">power</label>
-  <input type="range" id="fanPower" min="0" max="22" step="1" value="0">
-  <output id="fanPowerOut">&ndash;</output>
-  <label for="fanSwing">swing</label>
-  <input type="range" id="fanSwing" min="0" max="120" step="1" value="30">
-  <output id="fanSwingOut">&ndash;</output>
-  <label for="fanOffset">direction</label>
-  <input type="range" id="fanOffset" min="-60" max="60" step="1" value="0">
-  <output id="fanOffsetOut">&ndash;</output>
-</div>
-<div class="fan-actions">
-  <button id="fanZero" title="Set swing to 0, turn the direction slider until the head points straight ahead, then press this">Set as centre</button>
-</div>
-<div class="cleaner-note" id="fanNote">waiting for the fan&hellip;</div>
-
-<h2>History</h2>
-<div class="ranges" id="ranges"></div>
-<div class="legend" id="legend"></div>
-<svg class="chart" id="tempChart" viewBox="0 0 1000 300" preserveAspectRatio="xMidYMid meet"
-     role="img" aria-label="Temperature history"></svg>
-<div class="legend" id="humidityLegend"></div>
-<svg class="chart" id="humidityChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
-     role="img" aria-label="Humidity history"></svg>
-<div class="legend" id="batteryLegend"></div>
-<svg class="chart" id="batteryChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
-     role="img" aria-label="Battery voltage and link quality history"></svg>
-<div class="legend" id="dustLegend"></div>
-<svg class="chart" id="dustChart" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet"
-     role="img" aria-label="Dust history"></svg>
-
-<div class="readout" id="readout">&nbsp;</div>
 
 <h2>Devices</h2>
 <div class="grid">
@@ -235,6 +241,41 @@
     <div class="note" id="tabletNote">no report yet</div>
   </div>
 </div>
+
+<h2>Air cleaner</h2>
+<div id="cleanerControls">
+<div class="cleaner">
+  <div class="segmented" id="cleanerFan">
+    <button data-fan="off">Off</button><button data-fan="low">Low</button><button
+      data-fan="med">Medium</button><button data-fan="high">High</button>
+  </div>
+  <div class="segmented" id="cleanerMute">
+    <button data-mute="false">Sound</button><button data-mute="true">Mute</button>
+  </div>
+</div>
+<div class="cleaner-note" id="cleanerNote">waiting for the cleaner&hellip;</div>
+</div>
+<div class="cleaner-note muted" id="cleanerMissing" hidden>not available</div>
+
+<h2>Fan</h2>
+<div id="fanControls">
+<div class="fan">
+  <label for="fanPower">power</label>
+  <input type="range" id="fanPower" min="0" max="22" step="1" value="0">
+  <output id="fanPowerOut">&ndash;</output>
+  <label for="fanSwing">swing</label>
+  <input type="range" id="fanSwing" min="0" max="120" step="1" value="30">
+  <output id="fanSwingOut">&ndash;</output>
+  <label for="fanOffset">direction</label>
+  <input type="range" id="fanOffset" min="-60" max="60" step="1" value="0">
+  <output id="fanOffsetOut">&ndash;</output>
+</div>
+<div class="fan-actions">
+  <button id="fanZero" title="Set swing to 0, turn the direction slider until the head points straight ahead, then press this">Set as centre</button>
+</div>
+<div class="cleaner-note" id="fanNote">waiting for the fan&hellip;</div>
+</div>
+<div class="cleaner-note muted" id="fanMissing" hidden>not available</div>
 
 <h2>Gateway</h2>
 <table>
@@ -1028,7 +1069,7 @@ const DUST_SERIES = [
 const MIN_DUST_SPAN_UG = 30;
 // Both gutters the same width, so the panels' x axes line up even though only some of them
 // carry a right-hand scale. Misaligned panels cannot be read against each other.
-const PAD_LEFT = 52, PAD_RIGHT = 52, PAD_TOP = 14, PAD_BOTTOM = 28;
+const PAD_LEFT = 62, PAD_RIGHT = 62, PAD_TOP = 14, PAD_BOTTOM = 28;
 const Y_TICK_TARGET = 4;
 const X_TICK_TARGET = 5;
 // A flat trace still needs a scale with height, or it would sit on an axis of zero span.
@@ -1120,18 +1161,28 @@ function bandPath(points, bucketSeconds, xOf, yOf) {
 //
 // Gridlines come from the left group only. Two sets of horizontal lines at different
 // spacings turn a chart into a moire pattern and neither scale ends up readable.
+// The size a chart is drawn at: its rendered size in CSS pixels, so the viewBox maps one
+// unit to one pixel and text keeps its real size. Falls back to the panel's nominal size
+// while the element has no layout yet (hidden, or not attached).
+function chartSize(svgId, panel) {
+  const svg = el(svgId);
+  return { width: Math.round(svg.clientWidth) || CHART_WIDTH,
+           height: Math.round(svg.clientHeight) || panel.height };
+}
+
 function drawChart(svgId, panel) {
   const svg = el(svgId);
   if (!history) return;
-  const height = panel.height;
+  const { width, height } = chartSize(svgId, panel);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   const plotHeight = height - PAD_TOP - PAD_BOTTOM;
-  const plotWidth = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
+  const plotWidth = width - PAD_LEFT - PAD_RIGHT;
   const span = Math.max(1, history.to - history.from);
   const xOf = (ts) => PAD_LEFT + ((ts - history.from) / span) * plotWidth;
   const groups = panel.groups.filter((group) => group.extent);
 
   if (!groups.length) {
-    svg.innerHTML = `<text class="axis-text" x="${CHART_WIDTH / 2}" y="${height / 2}" `
+    svg.innerHTML = `<text class="axis-text" x="${width / 2}" y="${height / 2}" `
                   + `text-anchor="middle">no readings in this range yet</text>`;
     return;
   }
@@ -1148,12 +1199,12 @@ function drawChart(svgId, panel) {
       const y = yOf(value).toFixed(1);
       if (!onRight) {
         pieces.push(`<line class="grid-line" x1="${PAD_LEFT}" y1="${y}" `
-                  + `x2="${CHART_WIDTH - PAD_RIGHT}" y2="${y}"/>`);
+                  + `x2="${width - PAD_RIGHT}" y2="${y}"/>`);
       }
       // The label is coloured with its own series, which is what tells a reader which
       // edge belongs to which curve.
       pieces.push(`<text class="axis-text ${groups.length > 1 ? "axis-" + group.key : ""}" `
-                + `x="${onRight ? CHART_WIDTH - PAD_RIGHT + 7 : PAD_LEFT - 7}" y="${y}" `
+                + `x="${onRight ? width - PAD_RIGHT + 7 : PAD_LEFT - 7}" y="${y}" `
                 + `text-anchor="${onRight ? "start" : "end"}" `
                 + `dominant-baseline="middle">${formatValue(group.key, value)}</text>`);
     }
@@ -1184,7 +1235,7 @@ function drawChart(svgId, panel) {
     if (path) pieces.push(`<path class="trace ${trace.className}" d="${path}"/>`);
   }));
   if (panel.note) {
-    pieces.push(`<text class="axis-text" x="${CHART_WIDTH / 2}" `
+    pieces.push(`<text class="axis-text" x="${width / 2}" `
               + `y="${PAD_TOP + plotHeight / 2}" text-anchor="middle">${panel.note}</text>`);
   }
   pieces.push(`<g id="${svgId}Hover"></g>`);
@@ -1294,7 +1345,7 @@ function panels() {
   const link = linkTraces();
   const dust = dustTraces();
   const humidity = humidityTraces();
-  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "absolute humidity")
+  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "abs.")
     .map((trace) => ({ ...trace, className: `${placeClassOf(trace.key
       .slice(ABSOLUTE_KEY_PREFIX.length))} dashed` }));
   return [
@@ -1379,12 +1430,12 @@ function drawHover(ts, rows) {
     const group = el(panel.svgId).querySelector(`#${panel.svgId}Hover`);
     if (!group) return;
     if (!rows.length) { group.innerHTML = ""; return; }
+    const { width, height } = chartSize(panel.svgId, panel);
     const span = Math.max(1, history.to - history.from);
-    const x = PAD_LEFT + ((ts - history.from) / span)
-            * (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
+    const x = PAD_LEFT + ((ts - history.from) / span) * (width - PAD_LEFT - PAD_RIGHT);
     const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
-                 + `x2="${x.toFixed(1)}" y2="${panel.height - PAD_BOTTOM}"/>`];
-    const plotHeight = panel.height - PAD_TOP - PAD_BOTTOM;
+                 + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
+    const plotHeight = height - PAD_TOP - PAD_BOTTOM;
     rows.forEach((row) => {
       // Each marker is placed on its own trace's scale, or a volts reading would be drawn
       // against the percent axis and land somewhere meaningless.
@@ -1409,7 +1460,8 @@ function attachHover() {
       point.y = event.clientY;
       // Through the inverse CTM, so it stays correct at any rendered width.
       const local = point.matrixTransform(svg.getScreenCTM().inverse());
-      const fraction = (local.x - PAD_LEFT) / (CHART_WIDTH - PAD_LEFT - PAD_RIGHT);
+      const width = Math.round(svg.clientWidth) || CHART_WIDTH;
+      const fraction = (local.x - PAD_LEFT) / (width - PAD_LEFT - PAD_RIGHT);
       const ts = history.from + Math.min(1, Math.max(0, fraction))
                * (history.to - history.from);
       const rows = nearestAt(ts);
@@ -1440,6 +1492,24 @@ function attachHover() {
   });
 }
 
+function redrawCharts() {
+  if (!history) return;
+  const list = panels();
+  // Legends first: they share the cell with the chart, so a legend that wraps to a second
+  // line changes the height the chart then measures.
+  renderLegends(list);
+  list.forEach((panel) => drawChart(panel.svgId, panel));
+}
+
+// A chart drawn at its pixel size has to be redrawn when that size changes -- a rotation,
+// the kiosk's toolbar appearing, a legend wrapping. Once per frame at most.
+let redrawPending = false;
+new ResizeObserver(() => {
+  if (redrawPending) return;
+  redrawPending = true;
+  requestAnimationFrame(() => { redrawPending = false; redrawCharts(); });
+}).observe(document.getElementById("charts"));
+
 async function refreshHistory() {
   try {
     // link_src: the quality curve is the temperature node's link. Two nodes in different
@@ -1450,9 +1520,7 @@ async function refreshHistory() {
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
     seriesOrder = Object.keys(history.sensors)
       .filter((identifier) => !RETIRED_SENSORS.has(identifier)).sort();
-    const list = panels();
-    list.forEach((panel) => drawChart(panel.svgId, panel));
-    renderLegends(list);
+    redrawCharts();
   } catch (error) {
     // Its own failure, reported in its own place: the banner belongs to the live cards
     // and a chart that cannot load says nothing about whether the sensor is alive.
@@ -1474,7 +1542,25 @@ function panelSpeeds(mask) {
     .map((name) => CLEANER_LABELS[name]).join(" + ");
 }
 
+// A device that is offline or has never reported gets one plain line instead of controls
+// that could not do anything.
+function showAvailability(controlsId, missingId, available, detail) {
+  el(controlsId).hidden = !available;
+  el(missingId).hidden = available;
+  if (!available) {
+    el(missingId).textContent = "not available" + (detail ? ` \u00b7 ${detail}` : "");
+  }
+}
+
+function lastHeard(status) {
+  return status && typeof status.age_seconds === "number"
+    ? `last heard ${Math.round(status.age_seconds)} s ago` : "";
+}
+
 function renderCleaner(status) {
+  const available = Boolean(status && status.state && status.online);
+  showAvailability("cleanerControls", "cleanerMissing", available, lastHeard(status));
+  if (!available) return;
   const note = el("cleanerNote");
   const fanButtons = el("cleanerFan").querySelectorAll("button");
   const muteButtons = el("cleanerMute").querySelectorAll("button");
@@ -1601,6 +1687,9 @@ function renderFan(status) {
   const note = el("fanNote");
   fanStatus = status;
   renderClients(lastClientSources);
+  const available = Boolean(status.report && status.online);
+  showAvailability("fanControls", "fanMissing", available, lastHeard(status));
+  if (!available) return;
   // The panel has priority: while it is on the sliders only show what it set.
   const panelInControl = Boolean(status.online && status.report
     && (status.report.mode === "panel" || status.report.mode === "parking"));
@@ -1638,12 +1727,15 @@ async function refreshFan() {
   try {
     response = await fetch(FAN);
   } catch (error) {
-    showFanProblem("no connection to Home Assistant: " + error.message);
+    showAvailability("fanControls", "fanMissing", false,
+                     "no connection to Home Assistant: " + error.message);
     return;
   }
   if (!response.ok) {
-    showFanProblem(response.status === 502 || response.status === 503
-      ? "Home Assistant is restarting\u2026" : `Home Assistant answered HTTP ${response.status}`);
+    showAvailability("fanControls", "fanMissing", false,
+                     response.status === 502 || response.status === 503
+                       ? "Home Assistant is restarting\u2026"
+                       : `Home Assistant answered HTTP ${response.status}`);
     return;
   }
   renderFan(await response.json());
