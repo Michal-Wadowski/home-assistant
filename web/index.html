@@ -20,8 +20,9 @@
     /* Link panel: good is green, and the two loss modes are the warn/bad hues already used
        by the status cards, so a glance at the chart and a glance at the cards agree. */
     --series-ok: #7bc47f; --series-out: #f08080; --series-ack: #e0a458;
-    /* Dust. PM2.5 is the headline figure, so it gets the strongest hue. */
-    --series-pm1: #2dd4bf; --series-pm25: #facc15; --series-pm10: #f472b6;
+    /* Dust, coloured by harm: the finest fraction reaches deepest into the lungs, so PM1
+       is red, PM2.5 yellow, and the coarse PM10 a calm teal. */
+    --series-pm1: #f87171; --series-pm25: #facc15; --series-pm10: #2dd4bf;
     --series-tab: #38bdf8;
     --series-h: #67e8f9;
     --series-ah: #fcd34d;
@@ -45,6 +46,10 @@
   .q1, .q0 { color: var(--bad); } .qunknown { color: var(--muted); }
   /* A note that is flagging something: uncalibrated, synthetic, or out of the valid band. */
   .note.alert { color: var(--bad); }
+  /* Secondary figures under a card's headline: one line each, label then value. */
+  .card .row { font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .card .row .note { display: inline; }
+  .card .row b { font-weight: 600; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
   th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase;
@@ -58,8 +63,9 @@
   .banner.warn { background: var(--warn); color: #fff; }
   .muted { color: var(--muted); }
   footer { margin-top: 20px; color: var(--muted); font-size: 12px; }
-  /* Charts. The series colours are deliberately not red/green: those already mean
-     "bad"/"good" on the status cards above, and a cold outside reading is not a fault. */
+  /* Charts. Each room keeps one colour on every chart -- its temperature, humidity and
+     absolute humidity -- so a line is recognised by where it is, not re-learned per panel.
+     Red is used only for PM1, where it means what it says. */
   .chart { width: 100%; height: auto; display: block; touch-action: none; }
   .chart .grid-line { stroke: var(--line); stroke-width: 1; }
   .chart .axis-text { fill: var(--muted); font-size: 11px;
@@ -68,27 +74,27 @@
      which line needs no explaining. */
   .chart .axis-battery { fill: var(--series-b); }
   .chart .axis-quality { fill: var(--series-ok); }
-  .chart .axis-humidity { fill: var(--series-h); }
-  .chart .axis-absolute { fill: var(--series-ah); }
+  /* Absolute humidity takes its room's colour, dashed: colour says where, dash says what. */
+  .chart .trace.dashed { stroke-dasharray: 6 4; }
   .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
   .chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
   .chart .marker { stroke: var(--bg); stroke-width: 2; }
-  .series-0 { stroke: var(--series-0); fill: var(--series-0); }
-  .series-1 { stroke: var(--series-1); fill: var(--series-1); }
-  .series-2 { stroke: var(--series-2); fill: var(--series-2); }
-  .series-b { stroke: var(--series-b); fill: var(--series-b); }
-  .series-ok { stroke: var(--series-ok); fill: var(--series-ok); }
-  .series-pm1 { stroke: var(--series-pm1); fill: var(--series-pm1); }
-  .series-tab { stroke: var(--series-tab); fill: var(--series-tab); }
-  .series-h { stroke: var(--series-h); fill: var(--series-h); }
-  .series-ah { stroke: var(--series-ah); fill: var(--series-ah); }
-  .series-pm25 { stroke: var(--series-pm25); fill: var(--series-pm25); }
-  .series-pm10 { stroke: var(--series-pm10); fill: var(--series-pm10); }
-  .series-out { stroke: var(--series-out); fill: var(--series-out); }
-  .series-ack { stroke: var(--series-ack); fill: var(--series-ack); }
-  .series-att { stroke: var(--series-att); fill: var(--series-att); }
+  .series-0 { stroke: var(--series-0); fill: var(--series-0); color: var(--series-0); }
+  .series-1 { stroke: var(--series-1); fill: var(--series-1); color: var(--series-1); }
+  .series-2 { stroke: var(--series-2); fill: var(--series-2); color: var(--series-2); }
+  .series-b { stroke: var(--series-b); fill: var(--series-b); color: var(--series-b); }
+  .series-ok { stroke: var(--series-ok); fill: var(--series-ok); color: var(--series-ok); }
+  .series-pm1 { stroke: var(--series-pm1); fill: var(--series-pm1); color: var(--series-pm1); }
+  .series-tab { stroke: var(--series-tab); fill: var(--series-tab); color: var(--series-tab); }
+  .series-h { stroke: var(--series-h); fill: var(--series-h); color: var(--series-h); }
+  .series-ah { stroke: var(--series-ah); fill: var(--series-ah); color: var(--series-ah); }
+  .series-pm25 { stroke: var(--series-pm25); fill: var(--series-pm25); color: var(--series-pm25); }
+  .series-pm10 { stroke: var(--series-pm10); fill: var(--series-pm10); color: var(--series-pm10); }
+  .series-out { stroke: var(--series-out); fill: var(--series-out); color: var(--series-out); }
+  .series-ack { stroke: var(--series-ack); fill: var(--series-ack); color: var(--series-ack); }
+  .series-att { stroke: var(--series-att); fill: var(--series-att); color: var(--series-att); }
   .ranges { display: flex; gap: 6px; margin: 0 0 10px; }
   .ranges button { font: inherit; color: var(--fg); background: var(--panel);
                    border: 1px solid var(--line); border-radius: 7px; padding: 4px 12px;
@@ -97,7 +103,13 @@
   .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 2px;
             font-variant-numeric: tabular-nums; }
   .legend span.swatch { display: inline-block; width: 11px; height: 11px;
-                        border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+                        border-radius: 3px; margin-right: 6px; vertical-align: -1px;
+                        background: currentColor; }
+  /* The series classes set stroke/fill for the SVG and color for this swatch; a dashed
+     trace gets a dashed swatch, so the legend tells RH from absolute humidity too. */
+  .legend span.swatch.dashed { height: 3px; width: 14px; vertical-align: 3px; border-radius: 0;
+                               background: repeating-linear-gradient(90deg, currentColor 0 4px,
+                                                                     transparent 4px 7px); }
   .readout { color: var(--muted); font-size: 12px; min-height: 18px;
              font-variant-numeric: tabular-nums; }
   /* Air cleaner. The pressed button is what the node is asked to run; a button that is
@@ -143,42 +155,10 @@
 
 <div id="banner" class="banner"></div>
 
-<div class="grid">
-  <div class="card">
-    <div class="label">signal</div>
-    <div class="value bars qunknown" id="bars">&mdash;</div>
-    <div class="note" id="quality">no data yet</div>
-  </div>
-  <div class="card">
-    <div class="label">quality</div>
-    <div class="value" id="ratio">&ndash;</div>
-    <div class="note" id="ratioNote">delivery &times; efficiency</div>
-  </div>
-  <div class="card">
-    <div class="label">attempts</div>
-    <div class="value" id="lost">&ndash;</div>
-    <div class="note" id="lostNote">per reading</div>
-  </div>
-  <div class="card">
-    <div class="label">last packet</div>
-    <div class="value" id="lastPacket">&ndash;</div>
-    <div class="note" id="lastPacketNote">ago</div>
-  </div>
-  <div class="card">
-    <div class="label">battery</div>
-    <div class="value qunknown" id="battery">&mdash;</div>
-    <div class="note" id="batteryNote">not wired</div>
-  </div>
-  <div class="card">
-    <div class="label">dust PM2.5</div>
-    <div class="value qunknown" id="dust">&mdash;</div>
-    <div class="note" id="dustNote">not reporting</div>
-  </div>
-  <div class="card">
-    <div class="label">tablet</div>
-    <div class="value qunknown" id="tablet">&mdash;</div>
-    <div class="note" id="tabletNote">no report yet</div>
-  </div>
+<h2>Climate</h2>
+<div class="grid" id="placeCards">
+  <div class="card"><div class="label">rooms</div>
+  <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
 </div>
 
 <h2>Air cleaner</h2>
@@ -210,12 +190,6 @@
 </div>
 <div class="cleaner-note" id="fanNote">waiting for the fan&hellip;</div>
 
-<h2>Temperatures</h2>
-<div class="grid" id="sensorCards">
-  <div class="card"><div class="label">sensors</div>
-  <div class="value qunknown">&mdash;</div><div class="note">waiting&hellip;</div></div>
-</div>
-
 <h2>History</h2>
 <div class="ranges" id="ranges"></div>
 <div class="legend" id="legend"></div>
@@ -232,6 +206,35 @@
      role="img" aria-label="Dust history"></svg>
 
 <div class="readout" id="readout">&nbsp;</div>
+
+<h2>Devices</h2>
+<div class="grid">
+  <div class="card">
+    <div class="label">temperature node</div>
+    <div class="value bars qunknown" id="bars">&mdash;</div>
+    <div class="note" id="quality">no data yet</div>
+    <div class="row"><span class="muted">quality</span> <b id="ratio">&ndash;</b>
+      <span class="note" id="ratioNote">delivery &times; efficiency</span></div>
+    <div class="row"><span class="muted">attempts</span> <b id="lost">&ndash;</b>
+      <span class="note" id="lostNote">per reading</span></div>
+    <div class="row"><span class="muted">last packet</span> <b id="lastPacket">&ndash;</b>
+      <span class="note" id="lastPacketNote">ago</span></div>
+    <div class="row"><span class="muted">battery</span> <b class="qunknown" id="battery">&mdash;</b>
+      <span class="note" id="batteryNote">not wired</span></div>
+  </div>
+  <div class="card">
+    <div class="label">dust node</div>
+    <div class="value qunknown" id="dustNodeAge">&mdash;</div>
+    <div class="note" id="dustNodeAgeNote">not reporting</div>
+    <div class="row"><span class="muted">PMS</span> <b class="qunknown" id="pms">&mdash;</b>
+      <span class="note" id="pmsNote"></span></div>
+  </div>
+  <div class="card">
+    <div class="label">tablet</div>
+    <div class="value qunknown" id="tablet">&mdash;</div>
+    <div class="note" id="tabletNote">no report yet</div>
+  </div>
+</div>
 
 <h2>Gateway</h2>
 <table>
@@ -293,7 +296,7 @@ function renderLastPacket(state) {
   const note = el("lastPacketNote");
   if (!state || typeof state.age_seconds !== "number") {
     value.textContent = "–";
-    value.className = "value qunknown";
+    value.className = "qunknown";
     note.textContent = "nothing received";
     note.className = "note alert";
     return;
@@ -301,7 +304,7 @@ function renderLastPacket(state) {
   const age = state.age_seconds;
   value.textContent = (age < 100 ? age.toFixed(1) : Math.round(age)) + " s";
   const late = age > STALE_AFTER_SECONDS;
-  value.className = "value " + (late ? "q0" : "q4");
+  value.className = late ? "q0" : "q4";
   note.textContent = late ? "ago — frames are being missed"
                           : "ago · seq " + state.last_seq;
   note.className = late ? "note alert" : "note";
@@ -499,9 +502,9 @@ async function tick() {
     }
     const allSensors = holdSensors(
       (packet && packet.json ? sensorsIn(packet.json) : []).concat(dustSensors), Date.now());
-    renderSensors(allSensors.length ? { json: { s: allSensors } } : packet, mac, averages);
+    renderPlaces(allSensors, averages, dustRow(latest[DUST_NODE], dustLatest));
     renderBattery(packet);
-    renderDust(latest[DUST_NODE], dustLatest);
+    renderDustNode(sources[DUST_NODE], latest[DUST_NODE]);
     renderTablet(tabletStatus);
 
     if (!state) {
@@ -567,9 +570,44 @@ const AVERAGE_SAMPLES = 5;
 
 const SENSOR_NAMES = {
   "1A539D": "outside",
-  "C77FCF": "inside",
   "AHT": "bedroom",
+  "AHT10": "living room",
 };
+
+// DS18B20s taken out: each room's AHT reads the same temperature, so the second probe added
+// nothing. Their old readings are still in the recorder's history and are kept out of the
+// charts here; a frame that still carried one would not get a tile either.
+const RETIRED_SENSORS = new Set(["C77FCF", "941689"]);
+
+// Where each sensor is. The page is organised by place, not by sensor type: one tile per
+// room, carrying everything measured there. A place's headline temperature is the first
+// in its list that has a reading; any further ones are shown underneath it.
+// Humidity comes from the named sensor, and absolute humidity from that sensor's own
+// temperature, never another probe's. A sensor in no place still gets a tile of its own.
+const PLACES = [
+  { name: "outside", temperatures: ["1A539D"], className: "series-0" },
+  { name: "bedroom", temperatures: ["AHT"], humidity: "AHT", className: "series-1" },
+  { name: "living room", temperatures: ["AHT10"], humidity: "AHT10", dust: true,
+    className: "series-2" },
+];
+// For a sensor in no place yet: any colour no room has taken.
+const UNPLACED_CLASSES = ["series-h", "series-ah", "series-b"];
+
+function placeOf(id) {
+  return PLACES.find((place) => place.temperatures.includes(id) || place.humidity === id);
+}
+
+function placeClassOf(id) {
+  const place = placeOf(id);
+  if (place) return place.className;
+  const unplaced = seriesOrder.filter((identifier) => !placeOf(identifier));
+  return UNPLACED_CLASSES[Math.max(0, unplaced.indexOf(id)) % UNPLACED_CLASSES.length];
+}
+
+function placeNameOf(id) {
+  const place = placeOf(id);
+  return place ? place.name : nameOf(id);
+}
 
 // {id: {mean, count}} over the last AVERAGE_SAMPLES readings each sensor appears in.
 // Sensors are averaged independently: a frame missing one of them must not shift the
@@ -632,7 +670,7 @@ function renderBattery(packet) {
   const volts = packet && packet.json ? packet.json.v : undefined;
   if (typeof volts !== "number") {
     value.textContent = "\u2014";
-    value.className = "value qunknown";
+    value.className = "qunknown";
     note.textContent = "not wired";
     note.className = "note";
     return;
@@ -641,13 +679,13 @@ function renderBattery(packet) {
   if (isParked(packet)) {
     // The node has stopped itself to protect the cell. Said outright, because otherwise it
     // looks like a dead node: frames every quarter hour and no temperatures in them.
-    value.className = "value q0";
+    value.className = "q0";
     note.textContent = `parked below ${CUTOFF_VOLTS.toFixed(2)} V cutoff`;
     note.className = "note alert";
     return;
   }
   const [, label, colour] = BATTERY_BANDS.find(([floor]) => volts >= floor);
-  value.className = "value " + colour;
+  value.className = colour;
   note.textContent = label;
   note.className = (label === "low" || label === "critical") ? "note alert" : "note";
 }
@@ -667,31 +705,58 @@ function bandOf(bands, value) {
   return bands.filter(([floor]) => value >= floor).pop();
 }
 
-// The values come from the recorder, already calibrated. The raw bus frame is used only to
-// tell "node alive, PMS silent" (a frame with no pm) from "node not reporting" (no frame).
-function renderDust(packet, calibrated) {
-  const value = el("dust");
-  const note = el("dustNote");
+// The PM2.5 line of the dust node's place tile. The values come from the recorder, already
+// calibrated. The raw bus frame is used only to tell "node alive, PMS silent" (a frame with
+// no pm) from "node not reporting" (no frame).
+function dustRow(packet, calibrated) {
   const framesPm = packet && packet.json && packet.json.pm;
   const hasPm = Array.isArray(framesPm) && framesPm.length === DUST_SERIES.length;
   const pm = hasPm && calibrated
     ? [calibrated.pm.pm1, calibrated.pm.pm25, calibrated.pm.pm10].map(Math.round) : null;
   if (!pm) {
-    value.textContent = "\u2014";
-    value.className = "value qunknown";
-    note.textContent = packet ? "sensor not sending data" : "not reporting";
-    note.className = packet ? "note alert" : "note";
-    return;
+    return placeRow("PM2.5", "\u2014", "qunknown",
+                    packet ? "sensor not sending data" : "not reporting", !!packet);
   }
   const [pm1, pm25, pm10] = pm;
   const [, label, colour] = bandOf(PM25_BANDS, pm25);
   const [, label10] = bandOf(PM10_BANDS, pm10);
   const age = calibrated.ts ? Date.now() / 1000 - calibrated.ts : 0;
-  value.textContent = pm25 + " \u00b5g/m\u00b3";
-  value.className = "value " + colour;
-  note.textContent = `${label} \u00b7 PM1 ${pm1} \u00b7 PM10 ${pm10} (${label10})`
-    + (age > DUST_STALE_SECONDS ? ` \u00b7 ${age.toFixed(0)} s old` : "");
-  note.className = age > DUST_STALE_SECONDS ? "note alert" : "note";
+  const stale = age > DUST_STALE_SECONDS;
+  return placeRow("PM2.5", `${pm25} \u00b5g/m\u00b3`, colour,
+                  `${label} \u00b7 PM1 ${pm1} \u00b7 PM10 ${pm10} (${label10})`
+                  + (stale ? ` \u00b7 ${age.toFixed(0)} s old` : ""), stale);
+}
+
+// The dust node's device card: is it transmitting, and is its PMS delivering frames.
+function renderDustNode(state, packet) {
+  const age = el("dustNodeAge");
+  const ageNote = el("dustNodeAgeNote");
+  const pms = el("pms");
+  const pmsNote = el("pmsNote");
+  if (!state || typeof state.age_seconds !== "number") {
+    age.textContent = "\u2014";
+    age.className = "value qunknown";
+    ageNote.textContent = "not reporting";
+    ageNote.className = "note alert";
+    pms.textContent = "\u2014";
+    pms.className = "qunknown";
+    pmsNote.textContent = "";
+    return;
+  }
+  const late = state.age_seconds > DUST_STALE_SECONDS;
+  age.textContent = Math.round(state.age_seconds) + " s";
+  age.className = "value " + (late ? "q0" : "q4");
+  ageNote.textContent = late ? "since last packet \u2014 missing cycles"
+                             : `since last packet \u00b7 seq ${state.last_seq}`;
+  ageNote.className = late ? "note alert" : "note";
+  const frame = packet && packet.json ? packet.json : {};
+  const sending = Array.isArray(frame.pm);
+  pms.textContent = sending ? "sending" : "silent";
+  pms.className = sending ? "q4" : "q0";
+  pmsNote.textContent = sending
+    ? `${frame.n} frames/cycle \u00b7 ${frame.pe || 0} checksum errors`
+    : "no frames \u2014 is PMS TX connected?";
+  pmsNote.className = sending ? "note" : "note alert";
 }
 
 // The tablet's battery and what is being done about it. "requested" is the controller's
@@ -823,70 +888,78 @@ function holdSensors(current, now) {
   return shown.concat(current.filter((sensor) => !lastSeenSensors.has(sensor.id)));
 }
 
-// Only sensors that measure humidity carry "h"; the DS18B20s get no card for it.
-function humidityCard(sensor) {
-  if (typeof sensor.h !== "number") return "";
-  return `<div class="card"><div class="label">${nameOf(sensor.id)} humidity `
-       + `<span class="mac muted">${sensor.id}</span></div>`
-       + `<div class="value">${sensor.h.toFixed(HUMIDITY_DECIMALS)} %</div>`
-       + `<div class="note">relative humidity, latest reading</div>`
-       + (sensor.heldSeconds !== undefined
-          ? `<div class="note alert">last reading ${sensor.heldSeconds} s ago</div>` : "")
-       + `</div>`;
+// Absolute humidity in g/m3 from one sensor's own temperature and RH, by the Magnus
+// approximation -- the same formula the service uses for the chart.
+const MAGNUS_HPA = 6.112, MAGNUS_A = 17.62, MAGNUS_B_C = 243.12;
+const VAPOUR_G_K_PER_M3_HPA = 216.7, KELVIN_OFFSET = 273.15, PERCENT = 100;
+
+function absoluteHumidity(celsius, percent) {
+  const saturation = MAGNUS_HPA * Math.exp(MAGNUS_A * celsius / (MAGNUS_B_C + celsius));
+  return VAPOUR_G_K_PER_M3_HPA * (percent / PERCENT) * saturation / (KELVIN_OFFSET + celsius);
 }
 
-function renderSensors(packet, mac, averages) {
-  const grid = el("sensorCards");
-  const sensors = packet && packet.json ? sensorsIn(packet.json) : [];
+function placeRow(label, value, valueClass, note, alert) {
+  return `<div class="row"><span class="muted">${label}</span> `
+       + `<b class="${valueClass || ""}">${value}</b>`
+       + (note ? ` <span class="note${alert ? " alert" : ""}">${note}</span>` : "") + "</div>";
+}
 
-  if (sensors.length === 0) {
-    grid.innerHTML = '<div class="card"><div class="label">sensors</div>'
-      + '<div class="value qunknown">&mdash;</div><div class="note alert">'
-      + (mac ? "none reporting" : "waiting for a sensor") + "</div></div>";
-    return;
+function heldNote(sensor) {
+  return sensor.heldSeconds !== undefined ? `${sensor.heldSeconds} s old` : "";
+}
+
+// One tile per place. The headline temperature is the average of its last few readings --
+// a single DS18B20 conversion carries 0.0625 C of quantisation and the odd noisy read --
+// with the instantaneous value beside it, for watching it move.
+function placeTile(place, byId, averages, dustLine) {
+  const readings = place.temperatures.map((id) => byId.get(id))
+    .filter((sensor) => sensor && typeof sensor.t === "number");
+  const headline = readings[0];
+  let body;
+  if (headline) {
+    const average = (averages || {})[headline.id];
+    const [status, isAlert] = statusOf(headline);
+    const parts = [average ? `average of ${average.count} \u00b7 now ${headline.t.toFixed(2)}`
+                           : "latest reading"];
+    if (isAlert) parts.push(status);
+    if (heldNote(headline)) parts.push(heldNote(headline));
+    body = `<div class="value">${(average ? average.mean : headline.t).toFixed(2)} \u00b0C</div>`
+         + `<div class="note${isAlert || heldNote(headline) ? " alert" : ""}">`
+         + `${parts.join(" \u00b7 ")}</div>`;
+  } else {
+    body = '<div class="value qunknown">&mdash;</div><div class="note alert">no reading</div>';
   }
 
-  grid.innerHTML = sensors.map(sensor => {
-    if (typeof sensor.t !== "number") {
-      return `<div class="card"><div class="label">${nameOf(sensor.id)} `
-           + `<span class="mac muted">${sensor.id}</span></div>`
-           + '<div class="value qunknown">&mdash;</div>'
-           + '<div class="note alert">no reading</div></div>';
-    }
-    const [label, isAlert] = statusOf(sensor);
-    const average = (averages || {})[sensor.id];
+  const rows = [];
+  const humid = place.humidity && byId.get(place.humidity);
+  if (humid && typeof humid.h === "number") {
+    const absolute = typeof humid.t === "number"
+      ? `${absoluteHumidity(humid.t, humid.h).toFixed(ABSOLUTE_DECIMALS)} g/m\u00b3` : "";
+    rows.push(placeRow("humidity", `${humid.h.toFixed(HUMIDITY_DECIMALS)} %`, "",
+                       [absolute, heldNote(humid)].filter(Boolean).join(" \u00b7 "),
+                       !!heldNote(humid)));
+  }
+  readings.slice(1).forEach((sensor) => rows.push(
+    placeRow(sensor.id, `${sensor.t.toFixed(2)} \u00b0C`, "", heldNote(sensor),
+             !!heldNote(sensor))));
+  if (place.dust) rows.push(dustLine);
 
-    // The average is the headline. A single DS18B20 conversion carries 0.0625 C of
-    // quantisation and the occasional noisy read, so the mean of the last few is the
-    // better answer to "what is the temperature" -- the instantaneous value is shown
-    // underneath, for watching it move and for telling a real change from noise.
-    // Falls back to the latest reading when there is no history yet to average.
-    const primary = average ? average.mean : sensor.t;
-    const primaryNote = average ? `average of ${average.count}` : "latest reading";
+  const ids = place.temperatures.filter((id) => byId.has(id)).join(" \u00b7 ");
+  return `<div class="card"><div class="label">${place.name} `
+       + `<span class="mac muted">${ids}</span></div>${body}${rows.join("")}</div>`;
+}
 
-    // Two decimals: the correction cannot outrun the sensor's resolution, and the
-    // calibration document says not to present corrected values with more than that.
-    const parts = [];
-    if (average) {
-      parts.push(`now ${sensor.t.toFixed(2)} \u00b0C`);
-    }
-    if (typeof sensor.raw === "number") {
-      const delta = sensor.t - sensor.raw;
-      parts.push(`raw ${sensor.raw.toFixed(2)} (${delta >= 0 ? "+" : ""}${delta.toFixed(2)})`);
-    }
-    if (isAlert) {
-      parts.push(label);
-    }
-    if (sensor.heldSeconds !== undefined) {
-      parts.push(`last reading ${sensor.heldSeconds} s ago`);
-    }
-    return `<div class="card"><div class="label">${nameOf(sensor.id)} `
-         + `<span class="mac muted">${sensor.id}</span></div>`
-         + `<div class="value">${primary.toFixed(2)} \u00b0C</div>`
-         + `<div class="note">${primaryNote}</div>`
-         + `<div class="note${isAlert ? " alert" : ""}">${parts.join(" \u00b7 ")}</div></div>`
-         + humidityCard(sensor);
-  }).join("");
+function renderPlaces(sensors, averages, dustLine) {
+  sensors = sensors.filter((sensor) => !RETIRED_SENSORS.has(sensor.id));
+  const byId = new Map(sensors.map((sensor) => [sensor.id, sensor]));
+  const placed = new Set(PLACES.flatMap((place) =>
+    place.temperatures.concat(place.humidity ? [place.humidity] : [])));
+  const unplaced = sensors.filter((sensor) => !placed.has(sensor.id)).map((sensor) => ({
+    name: nameOf(sensor.id), temperatures: [sensor.id],
+    humidity: typeof sensor.h === "number" ? sensor.id : undefined,
+  }));
+  el("placeCards").innerHTML = PLACES.concat(unplaced)
+    .map((place) => placeTile(place, byId, averages, dustLine)).join("");
 }
 
 // ---------------------------------------------------------------------------------
@@ -1130,10 +1203,10 @@ function groupFor(panel, key) {
 
 function tracesFor() {
   if (!history) return [];
-  return seriesOrder.map((identifier, index) => ({
+  return seriesOrder.map((identifier) => ({
     key: identifier,
     name: nameOf(identifier),
-    className: `series-${index % 3}`,
+    className: placeClassOf(identifier),
     points: history.sensors[identifier] || [],
   })).filter((trace) => trace.points.length);
 }
@@ -1142,18 +1215,17 @@ function humidityTraces() {
   const humidity = (history && history.humidity) || {};
   return Object.keys(humidity).sort().map((identifier) => ({
     key: HUMIDITY_KEY_PREFIX + identifier,
-    name: `${nameOf(identifier)} humidity`,
-    className: "series-h",
+    name: `${placeNameOf(identifier)} humidity`,
+    className: placeClassOf(identifier),
     points: humidity[identifier],
   })).filter((trace) => trace.points.length);
 }
 
-function derivedTraces(series, prefix, suffix, className) {
+function derivedTraces(series, prefix, suffix) {
   const byId = (history && history[series]) || {};
   return Object.keys(byId).sort().map((identifier) => ({
     key: prefix + identifier,
-    name: `${nameOf(identifier)} ${suffix}`,
-    className,
+    name: `${placeNameOf(identifier)} ${suffix}`,
     points: byId[identifier],
   })).filter((trace) => trace.points.length);
 }
@@ -1222,8 +1294,9 @@ function panels() {
   const link = linkTraces();
   const dust = dustTraces();
   const humidity = humidityTraces();
-  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX,
-                                 "absolute humidity", "series-ah");
+  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "absolute humidity")
+    .map((trace) => ({ ...trace, className: `${placeClassOf(trace.key
+      .slice(ABSOLUTE_KEY_PREFIX.length))} dashed` }));
   return [
     { svgId: "tempChart", legendId: "legend", height: TEMP_HEIGHT,
       empty: "no temperatures recorded yet",
@@ -1375,7 +1448,8 @@ async function refreshHistory() {
     if (!response.ok) throw new Error("HTTP " + response.status);
     history = await response.json();
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
-    seriesOrder = Object.keys(history.sensors).sort();
+    seriesOrder = Object.keys(history.sensors)
+      .filter((identifier) => !RETIRED_SENSORS.has(identifier)).sort();
     const list = panels();
     list.forEach((panel) => drawChart(panel.svgId, panel));
     renderLegends(list);
