@@ -80,6 +80,14 @@
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
   .chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+  /* Where measurement ends and forecast begins. */
+  .chart .now-line { stroke: var(--fg); stroke-width: 1; opacity: .35; }
+  .chart .future { fill: var(--fg); opacity: .03; }
+  /* The forecast tile's next hours: time, sky, temperature, rain chance, one column each. */
+  .fc-strip { display: grid; grid-auto-flow: column; grid-template-rows: repeat(4, auto);
+              gap: 0 12px; margin-top: 4px; font-size: 12px; text-align: center;
+              font-variant-numeric: tabular-nums; }
+  .fc-strip .sky { font-size: 16px; line-height: 1.3; }
   .chart .marker { stroke: var(--bg); stroke-width: 2; }
   .series-0 { stroke: var(--series-0); fill: var(--series-0); color: var(--series-0); }
   .series-1 { stroke: var(--series-1); fill: var(--series-1); color: var(--series-1); }
@@ -1013,6 +1021,73 @@ function placeTile(place, byId, averages, extraLines) {
        + `<span class="mac muted">${ids}</span></div>${body}${rows.join("")}</div>`;
 }
 
+// WMO weather codes, as Open-Meteo reports them, to one symbol each.
+function skyOf(code, night) {
+  if (code === 0 || code === 1) return night ? "\u{1F319}" : code === 0 ? "\u2600\uFE0F" : "\u{1F324}\uFE0F";
+  if (code === 2) return night ? "\u2601\uFE0F" : "\u26C5";
+  if (code === 3) return "\u2601\uFE0F";
+  if (code === 45 || code === 48) return "\u{1F32B}\uFE0F";
+  if (code >= 51 && code <= 57) return "\u{1F326}\uFE0F";
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "\u{1F327}\uFE0F";
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return "\u{1F328}\uFE0F";
+  if (code >= 95) return "\u26C8\uFE0F";
+  return "\u2013";
+}
+
+function dayOf(timestamp) {
+  return ((forecast && forecast.daily) || [])
+    .find((day) => timestamp >= day.ts && timestamp < day.ts + SECONDS_PER_DAY);
+}
+
+function isNight(timestamp) {
+  const day = dayOf(timestamp);
+  return Boolean(day && (timestamp < day.sunrise || timestamp > day.sunset));
+}
+
+function clockOf(timestamp) {
+  return new Date(timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function rainOf(day) {
+  if (!day.precipitation_probability_max) return "dry";
+  return `rain ${day.precipitation_probability_max}%`
+       + (day.precipitation_sum ? `, ${day.precipitation_sum.toFixed(1)} mm` : "");
+}
+
+function dayLine(day) {
+  return `${skyOf(day.weather_code, false)} ${Math.round(day.temperature_2m_min)}\u00b0 / `
+       + `${Math.round(day.temperature_2m_max)}\u00b0 \u00b7 ${rainOf(day)}`;
+}
+
+function forecastTile() {
+  if (!forecast || !Array.isArray(forecast.hourly)) {
+    return '<div class="card"><div class="label">forecast</div>'
+         + '<div class="value qunknown">&mdash;</div><div class="note alert">'
+         + `${(forecast && forecast.error) || "not loaded yet"}</div></div>`;
+  }
+  const now = Date.now() / 1000;
+  const today = dayOf(now);
+  const tomorrow = today && dayOf(today.ts + SECONDS_PER_DAY + 1);
+  const upcoming = forecast.hourly.filter((hour) => hour.ts >= now - HOUR)
+    .slice(0, FORECAST_STRIP_HOURS).filter((hour, index) => index % FORECAST_STRIP_STEP_HOURS === 0);
+  const strip = upcoming.map((hour) =>
+    `<div class="muted">${new Date(hour.ts * 1000).getHours()}h</div>`
+    + `<div class="sky">${skyOf(hour.weather_code, isNight(hour.ts))}</div>`
+    + `<div>${Math.round(hour.temperature_2m)}\u00b0</div>`
+    + `<div class="muted">${hour.precipitation_probability ? hour.precipitation_probability + "%" : ""}</div>`
+  ).join("");
+  const age = Math.round((now - forecast.fetched_at) / SECONDS_PER_MINUTE);
+  return '<div class="card"><div class="label">forecast <span class="mac muted">Open-Meteo</span></div>'
+       + (today ? `<div class="value">${Math.round(today.temperature_2m_min)}\u00b0 / `
+                  + `${Math.round(today.temperature_2m_max)}\u00b0</div>`
+                  + `<div class="note">today ${skyOf(today.weather_code, false)} ${rainOf(today)}`
+                  + ` \u00b7 sun ${clockOf(today.sunrise)}\u2013${clockOf(today.sunset)}</div>` : "")
+       + `<div class="fc-strip">${strip}</div>`
+       + (tomorrow ? placeRow("tomorrow", dayLine(tomorrow), "", "") : "")
+       + (forecast.error ? `<div class="note alert">${forecast.error} \u00b7 ${age} min old</div>` : "")
+       + "</div>";
+}
+
 function renderPlaces(sensors, averages, extraLines) {
   sensors = sensors.filter((sensor) => !RETIRED_SENSORS.has(sensor.id));
   const byId = new Map(sensors.map((sensor) => [sensor.id, sensor]));
@@ -1023,7 +1098,7 @@ function renderPlaces(sensors, averages, extraLines) {
     humidity: typeof sensor.h === "number" ? sensor.id : undefined,
   }));
   el("placeCards").innerHTML = PLACES.concat(unplaced)
-    .map((place) => placeTile(place, byId, averages, extraLines)).join("");
+    .map((place) => placeTile(place, byId, averages, extraLines)).join("") + forecastTile();
 }
 
 // ---------------------------------------------------------------------------------
@@ -1044,6 +1119,13 @@ const LINK = "/home-assistant/link";
 const DUST_LATEST = "/home-assistant/dust/latest";
 const TABLET = "/home-assistant/tablet";
 const AIRLY = "/home-assistant/airly";
+const FORECAST = "/home-assistant/forecast";
+// How far past "now" the charts reach while a forecast is loaded, as a fraction of the
+// range: 1 h looks 30 min ahead, 6 h three hours, 24 h twelve.
+const FORECAST_AHEAD_FRACTION = 0.5;
+const FORECAST_STRIP_HOURS = 12;
+const FORECAST_STRIP_STEP_HOURS = 2;
+const SECONDS_PER_DAY = 86400;
 // Airly's own value is an hourly average refreshed about hourly; past this it has stopped.
 const AIRLY_STALE_SECONDS = 2 * 3600;
 const SECONDS_PER_MINUTE = 60;
@@ -1114,6 +1196,7 @@ const MARKER_RADIUS = 3.5;
 
 let rangeHours = DEFAULT_RANGE_HOURS;
 let history = null;
+let forecast = null;
 let seriesOrder = [];
 
 const svgEscape = (value) => String(value).replace(/[&<>"]/g,
@@ -1198,15 +1281,24 @@ function chartSize(svgId, panel) {
            height: Math.round(svg.clientHeight) || panel.height };
 }
 
+// The charts' common time axis: the history window, extended into the future while there
+// is a forecast to draw there. Every chart shares it, so their times still line up.
+function timeAxis() {
+  const ahead = forecast && Array.isArray(forecast.hourly)
+    ? rangeHours * HOUR * FORECAST_AHEAD_FRACTION : 0;
+  return { from: history.from, now: history.to, to: history.to + ahead };
+}
+
 function drawChart(svgId, panel) {
   const svg = el(svgId);
   if (!history) return;
+  const axis = timeAxis();
   const { width, height } = chartSize(svgId, panel);
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   const plotHeight = height - PAD_TOP - PAD_BOTTOM;
   const plotWidth = width - PAD_LEFT - PAD_RIGHT;
-  const span = Math.max(1, history.to - history.from);
-  const xOf = (ts) => PAD_LEFT + ((ts - history.from) / span) * plotWidth;
+  const span = Math.max(1, axis.to - axis.from);
+  const xOf = (ts) => PAD_LEFT + ((ts - axis.from) / span) * plotWidth;
   const groups = panel.groups.filter((group) => group.extent);
 
   if (!groups.length) {
@@ -1243,14 +1335,22 @@ function drawChart(svgId, panel) {
   // Ticks land on wall-clock multiples in local time, so a 6 h view reads 18:00, 20:00
   // rather than an arbitrary offset from whenever the page happened to load.
   const offset = new Date().getTimezoneOffset() * MINUTE;
-  for (let ts = Math.ceil((history.from - offset) / xStep) * xStep + offset;
-       ts <= history.to; ts += xStep) {
+  for (let ts = Math.ceil((axis.from - offset) / xStep) * xStep + offset;
+       ts <= axis.to; ts += xStep) {
     const x = xOf(ts).toFixed(1);
     pieces.push(`<line class="grid-line" x1="${x}" y1="${PAD_TOP}" x2="${x}" `
               + `y2="${PAD_TOP + plotHeight}"/>`);
     pieces.push(`<text class="axis-text" x="${x}" y="${height - PAD_BOTTOM + 15}" `
               + `text-anchor="middle">${new Date(ts * 1000)
                   .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</text>`);
+  }
+
+  if (axis.to > axis.now) {
+    const nowX = xOf(axis.now).toFixed(1);
+    pieces.push(`<rect class="future" x="${nowX}" y="${PAD_TOP}" `
+              + `width="${(width - PAD_RIGHT - nowX).toFixed(1)}" height="${plotHeight}"/>`);
+    pieces.push(`<line class="now-line" x1="${nowX}" y1="${PAD_TOP}" x2="${nowX}" `
+              + `y2="${PAD_TOP + plotHeight}"/>`);
   }
 
   // Bands behind every line, so one group's band cannot bury another group's curve.
@@ -1307,6 +1407,25 @@ function derivedTraces(series, prefix, suffix) {
     name: `${placeNameOf(identifier)} ${suffix}`,
     points: byId[identifier],
   })).filter((trace) => trace.points.length);
+}
+
+// The model's outside temperature, dashed in the outside colour, across the whole axis: in
+// the past it lies under the measured line, which shows how far off the model runs; past
+// "now" it is the forecast.
+function forecastTrace() {
+  if (!history || !forecast || !Array.isArray(forecast.hourly)) return [];
+  const axis = timeAxis();
+  const points = forecast.hourly
+    .filter((hour) => typeof hour.temperature_2m === "number"
+                      && hour.ts >= axis.from && hour.ts <= axis.to)
+    .map((hour) => ({ ts: hour.ts, mean: hour.temperature_2m,
+                      min: hour.temperature_2m, max: hour.temperature_2m }));
+  // Named for the end of the axis, because that is the value the legend shows.
+  const aheadMinutes = Math.round((axis.to - axis.now) / SECONDS_PER_MINUTE);
+  const ahead = aheadMinutes >= SECONDS_PER_MINUTE
+    ? `+${Math.round(aheadMinutes / SECONDS_PER_MINUTE)} h` : `+${aheadMinutes} min`;
+  return points.length ? [{ key: "forecast", name: `forecast ${ahead}`, points,
+                            className: `${placeClassOf("1A539D")} dashed` }] : [];
 }
 
 function batteryTrace() {
@@ -1381,7 +1500,7 @@ function formatValue(key, value) {
 // each keeps its own y scale -- and so adding a panel is one entry rather than a new branch
 // in every function that draws. The link panel's extent is fixed rather than fitted.
 function panels() {
-  const temperatures = tracesFor();
+  const temperatures = tracesFor().concat(forecastTrace());
   const battery = batteryTrace();
   const link = linkTraces();
   const dust = dustTraces().concat(outdoorDustTraces());
@@ -1472,8 +1591,9 @@ function drawHover(ts, rows) {
     if (!group) return;
     if (!rows.length) { group.innerHTML = ""; return; }
     const { width, height } = chartSize(panel.svgId, panel);
-    const span = Math.max(1, history.to - history.from);
-    const x = PAD_LEFT + ((ts - history.from) / span) * (width - PAD_LEFT - PAD_RIGHT);
+    const axis = timeAxis();
+    const span = Math.max(1, axis.to - axis.from);
+    const x = PAD_LEFT + ((ts - axis.from) / span) * (width - PAD_LEFT - PAD_RIGHT);
     const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
                  + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
     const plotHeight = height - PAD_TOP - PAD_BOTTOM;
@@ -1503,8 +1623,8 @@ function attachHover() {
       const local = point.matrixTransform(svg.getScreenCTM().inverse());
       const width = Math.round(svg.clientWidth) || CHART_WIDTH;
       const fraction = (local.x - PAD_LEFT) / (width - PAD_LEFT - PAD_RIGHT);
-      const ts = history.from + Math.min(1, Math.max(0, fraction))
-               * (history.to - history.from);
+      const axis = timeAxis();
+      const ts = axis.from + Math.min(1, Math.max(0, fraction)) * (axis.to - axis.from);
       const rows = nearestAt(ts);
       drawHover(ts, rows);
       el("readout").innerHTML = rows.length
@@ -1555,9 +1675,13 @@ async function refreshHistory() {
   try {
     // link_src: the quality curve is the temperature node's link. Two nodes in different
     // places have two different links, and one score over both would describe neither.
-    const response = await fetch(`${HISTORY}?hours=${rangeHours}&link_src=${SENSOR}`);
+    const [response, forecastResponse] = await Promise.all([
+      fetch(`${HISTORY}?hours=${rangeHours}&link_src=${SENSOR}`),
+      fetch(FORECAST).catch(() => null),
+    ]);
     if (!response.ok) throw new Error("HTTP " + response.status);
     history = await response.json();
+    forecast = forecastResponse && forecastResponse.ok ? await forecastResponse.json() : null;
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
     seriesOrder = Object.keys(history.sensors)
       .filter((identifier) => !RETIRED_SENSORS.has(identifier)).sort();

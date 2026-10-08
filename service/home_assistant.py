@@ -28,6 +28,7 @@ like the nginx route:
     POST /tablet  {"level": 0-100, "charging": bool}    tablet battery   -> 200 JSON
     GET  /tablet                                        charger status   -> 200 JSON
     GET  /airly                                         outdoor PM, poll state -> 200
+    GET  /forecast                                      Open-Meteo forecast -> 200 JSON
     POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool}  -> 202 JSON
     GET  /cleaner                                       air cleaner state -> 200 JSON
     POST /fan {"power": 0-22, "swing": 0-120, "offset": -60-60}  fan settings -> 200 JSON
@@ -202,6 +203,23 @@ AIRLY_TIMEOUT_SECONDS = 20
 AIRLY_CHANNELS = {"PM1": "pm1", "PM25": "pm25", "PM10": "pm10"}
 AIRLY_CAQI_INDEX = "AIRLY_CAQI"
 DEFAULT_AIRLY_KEY_FILE = "/run/secrets/airly_api_key"
+
+# Weather forecast from Open-Meteo: free, no key, and it blends ECMWF, ICON and GFS for the
+# location. Its models run a few times a day, so half-hourly is more than fresh enough at
+# about 50 of the 10,000 calls a day it allows.
+FORECAST_API = "https://api.open-meteo.com/v1/forecast"
+FORECAST_POLL_SECONDS = 30 * 60
+FORECAST_RETRY_SECONDS = 2 * 60
+FORECAST_TIMEOUT_SECONDS = 20
+# A day back as well as two ahead: the page draws the model's line under the measured one
+# for the whole day chart, which is how far off the forecast runs becomes visible.
+FORECAST_PAST_DAYS = 1
+FORECAST_DAYS = 2
+FORECAST_HOURLY = ("temperature_2m", "apparent_temperature", "precipitation_probability",
+                   "precipitation", "weather_code", "wind_speed_10m", "cloud_cover")
+FORECAST_DAILY = ("temperature_2m_max", "temperature_2m_min", "precipitation_sum",
+                  "precipitation_probability_max", "weather_code", "sunrise", "sunset")
+FORECAST_FILENAME = "forecast.json"
 CHARGER_TICK_SECONDS = 30
 # How long after a send the node's frames may still show the old pin state before that
 # counts as a disagreement: relay (~2 s) plus a node cycle (10 s), with margin.
@@ -1666,6 +1684,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self.charger.status())
         if route == "/airly":
             return self._send_json(200, self.airly.status())
+        if route == "/forecast":
+            return self._send_json(200, self.forecast.status())
         if route == "/cleaner":
             return self._send_json(200, self.cleaner.status())
         if route == "/fan":
@@ -1973,6 +1993,99 @@ class AirlyPoller(threading.Thread):
                     "quota_left": self.quota_left}
 
 
+def columns_to_rows(block, names):
+    """Open-Meteo's column arrays ({"time": [...], "x": [...]}) as one dict per time step."""
+    if not isinstance(block, dict) or not isinstance(block.get("time"), list):
+        return []
+    rows = []
+    for index, timestamp in enumerate(block["time"]):
+        row = {"ts": timestamp}
+        for name in names:
+            values = block.get(name)
+            row[name] = values[index] if isinstance(values, list) and index < len(values) \
+                else None
+        rows.append(row)
+    return rows
+
+
+class ForecastPoller(threading.Thread):
+    """The Open-Meteo forecast for the house, refreshed every FORECAST_POLL_SECONDS.
+
+    Kept whole in memory and in one JSON file, not in the reading store: a forecast is
+    replaced by the next one, never accumulated, and the file means a restart serves the
+    last forecast at once instead of nothing until the first fetch returns.
+    """
+
+    def __init__(self, data_dir, latitude, longitude):
+        super().__init__(daemon=True)
+        self.path = os.path.join(data_dir, FORECAST_FILENAME)
+        self.url = None
+        if latitude and longitude:
+            self.url = "%s?%s" % (FORECAST_API, urllib.parse.urlencode({
+                "latitude": latitude, "longitude": longitude,
+                "hourly": ",".join(FORECAST_HOURLY), "daily": ",".join(FORECAST_DAILY),
+                "past_days": FORECAST_PAST_DAYS, "forecast_days": FORECAST_DAYS,
+                "timezone": "auto", "timeformat": "unixtime"}))
+        self.lock = threading.Lock()
+        self.forecast = self._load()
+        self.error = None if self.url else "no location configured"
+
+    def _load(self):
+        try:
+            with open(self.path) as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return None
+
+    def _save(self, forecast):
+        temporary = self.path + ".tmp"
+        try:
+            with open(temporary, "w") as handle:
+                json.dump(forecast, handle)
+            os.replace(temporary, self.path)
+        except OSError as error:
+            log("forecast: cannot save %s: %s" % (self.path, error))
+
+    def poll(self):
+        request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=FORECAST_TIMEOUT_SECONDS) as response:
+            document = json.loads(response.read().decode("utf-8"))
+        hourly = columns_to_rows(document.get("hourly"), FORECAST_HOURLY)
+        if not hourly:
+            raise ValueError("Open-Meteo returned no hourly forecast")
+        forecast = {"fetched_at": time.time(),
+                    "utc_offset_seconds": document.get("utc_offset_seconds"),
+                    "hourly": hourly,
+                    "daily": columns_to_rows(document.get("daily"), FORECAST_DAILY)}
+        with self.lock:
+            self.forecast = forecast
+            self.error = None
+        self._save(forecast)
+        return len(hourly)
+
+    def run(self):
+        if not self.url:
+            log("forecast: disabled, no coordinates")
+            return
+        while True:
+            try:
+                hours = self.poll()
+                log("forecast: %d hours" % hours)
+                delay = FORECAST_POLL_SECONDS
+            except (OSError, ValueError) as error:
+                with self.lock:
+                    self.error = str(error)
+                log("forecast: %s" % error)
+                delay = FORECAST_RETRY_SECONDS
+            time.sleep(delay)
+
+    def status(self):
+        with self.lock:
+            document = dict(self.forecast or {})
+            document["error"] = self.error
+            return document
+
+
 def main():
     port = env_int("HA_PORT", DEFAULT_PORT)
     data_dir = env_text("HA_DATA_DIR", DEFAULT_DATA_DIR)
@@ -2004,16 +2117,21 @@ def main():
     charger = ChargerController(store, env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
                                 env_text("HA_CHARGER_NODE", DEFAULT_CHARGER_NODE))
     charger.start()
+    # The house's coordinates: Airly interpolates its air there, Open-Meteo forecasts it.
+    latitude = env_text("HA_LATITUDE", "")
+    longitude = env_text("HA_LONGITUDE", "")
     airly = AirlyPoller(store, env_text("HA_AIRLY_KEY_FILE", DEFAULT_AIRLY_KEY_FILE),
-                        env_text("HA_AIRLY_INSTALLATION_ID", ""),
-                        env_text("HA_AIRLY_LAT", ""), env_text("HA_AIRLY_LNG", ""))
+                        env_text("HA_AIRLY_INSTALLATION_ID", ""), latitude, longitude)
     airly.start()
+    forecast = ForecastPoller(data_dir, latitude, longitude)
+    forecast.start()
 
     HomeAssistantHandler.store = store
     HomeAssistantHandler.collector = collector
     HomeAssistantHandler.charger = charger
     HomeAssistantHandler.cleaner = cleaner
     HomeAssistantHandler.airly = airly
+    HomeAssistantHandler.forecast = forecast
     HomeAssistantHandler.links = links
     HomeAssistantHandler.fan = FanController(data_dir)
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)
