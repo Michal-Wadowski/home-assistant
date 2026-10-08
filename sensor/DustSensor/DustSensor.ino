@@ -1,5 +1,12 @@
 // Dust sensor node: a Plantower PMS particulate sensor on the old ESP8266, reporting over
-// ESP-NOW to the watchdog gateway exactly like the DS18B20 node does.
+// WiFi straight to espnow-service -- the same frames the ESP-NOW nodes send, POSTed to the
+// same endpoint the watchdog gateway relays them to, so nothing downstream can tell the
+// difference. Mains powered, so a WiFi association costs nothing that matters, and it
+// takes the watchdog relay out of this node's path. WiFi credentials live in Secrets.h,
+// which is not committed:
+//
+//   static const char WIFI_SSID[] = "...";
+//   static const char WIFI_PASSWORD[] = "...";
 //
 //   arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 .
 //
@@ -57,17 +64,26 @@
 #include "Calibration.h"
 #include "Aht10.h"
 
+#include <ESP8266HTTPClient.h>
+#include <WiFiClient.h>
+#include "Secrets.h"
+
 extern "C" {
-#include <espnow.h>
 #include <user_interface.h>
 }
 
-// --- radio -----------------------------------------------------------------------------
-// The watchdog is an associated station on the AP's channel, and the AP is pinned to 1,
-// so ESP-NOW is hardcoded to 1 everywhere. A mismatch makes every packet vanish silently.
-static const uint8_t ESPNOW_CHANNEL = 1;
-static uint8_t gatewayMac[] = {0x68, 0xC6, 0x3A, 0xD1, 0x91, 0x18};
-static const int ESPNOW_OK = 0;
+// --- network ---------------------------------------------------------------------------
+// The LAN entry point: nginx lets LAN clients through without a password.
+static const char BUS_URL[] = "http://192.168.0.52/espnow";
+// Every request blocks loop(), and the PMS keeps writing into a 1 KB buffer meanwhile --
+// about a second of frames -- so a request that hangs must give up well before that fills.
+static const uint16_t HTTP_TIMEOUT_MS = 800;
+static const int HTTP_STATUS_OK = 200;
+// How long setup() waits for the first association before starting anyway. Frames sent
+// before it count as failed attempts, which is what they are.
+static const uint32_t WIFI_CONNECT_WAIT_MS = 10000;
+static const char COMMAND_ID_HEADER[] = "X-Command-Id";
+static const char COMMAND_LAST_ID_HEADER[] = "X-Command-Last-Id";
 
 // --- cycle -----------------------------------------------------------------------------
 // One frame per cycle, carrying the average of every good PMS frame since the last one.
@@ -83,7 +99,7 @@ static const uint32_t RETRY_BACKOFF_FIRST_MS = 100;
 static const uint32_t RETRY_BACKOFF_MAX_MS = 10000;
 static const uint32_t RETRY_AIRTIME_BUDGET_MS = CYCLE_MS;
 static const uint8_t FIRST_ATTEMPT = 1;
-// The ESP-NOW payload limit.
+// The ESP-NOW payload limit, kept so the frame stays the shape the other nodes send.
 static const size_t FRAME_BYTES = 250;
 
 // --- PMS -------------------------------------------------------------------------------
@@ -106,8 +122,9 @@ static const uint8_t PMS_CHANNELS = 3;              // PM1.0, PM2.5, PM10
 static const size_t PMS_RX_BUFFER_BYTES = 1024;
 
 // --- tablet charger --------------------------------------------------------------------
-// Home Assistant sends {"charger":"on"} or {"charger":"off"} through the bus; the gateway
-// relays it here over ESP-NOW. Absolute commands, re-sent every few minutes.
+// Home Assistant queues {"charger":"on"} or {"charger":"off"} on the bus, addressed to this
+// node as its own gateway, and the node fetches it once a cycle. Absolute commands,
+// re-sent every few minutes.
 static const uint8_t CHARGER_PIN = 5;
 // If "off" is not refreshed for this long, release the pin and let the charger run. The
 // service re-sends every 5 min; missing six in a row means it, the bus or the gateway is
@@ -211,35 +228,100 @@ static uint32_t ahtFailures = 0;
 // The charger pin: true while it is driven HIGH (charger cut off).
 static bool chargerCut = false;
 static unsigned long chargerCommandAt = 0;
-// A received command, handed from the SDK's receive callback to loop().
+// A received command, handed from pollCommands() to the charger logic in loop().
 static volatile bool commandPending = false;
 static char commandText[COMMAND_BYTES];
 static uint32_t commandsAccepted = 0;
 
-// Written from the SDK's send callback, read from loop().
+// The outcome of the last POST, read by the retry state machine in loop().
 static volatile bool ackArrived = false;
 static volatile bool ackSuccess = false;
 
 static uint32_t delivered = 0;
 static uint32_t failedFrames = 0;
 
-void onSent(uint8_t *mac, uint8_t status) {
-  (void) mac;
-  // SDK context: set flags and leave.
-  ackSuccess = (status == 0);
-  ackArrived = true;
+// One HTTP request against the bus. The WiFiClient lives here, not in a global, so a
+// connection that went wrong is never reused.
+String busUrl(const char *path) {
+  return String(BUS_URL) + path;
 }
 
-// SDK context: copy and leave. Only the gateway may command the charger -- anything else
-// transmitting on the channel is ignored.
-void onReceive(uint8_t *mac, uint8_t *data, uint8_t length) {
-  if (memcmp(mac, gatewayMac, sizeof(gatewayMac)) != 0 || commandPending) {
+bool postFrame() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  // rssi rides along: unlike an ESP-NOW frame, this link can report its own signal.
+  String url = busUrl("/packets?src=") + WiFi.macAddress() + "&rssi=" + WiFi.RSSI();
+  if (!http.begin(client, url)) {
+    return false;
+  }
+  http.addHeader("Content-Type", "application/json");
+  int status = http.POST((uint8_t *) framePayload, frameLength);
+  http.end();
+  return status == HTTP_STATUS_OK;
+}
+
+// Tells the bus the command arrived, so its attempt log reads the same as for a gateway.
+void reportCommand(const String &commandId) {
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  if (http.begin(client, busUrl("/commands/") + commandId + "/status?result=ok&gw="
+                         + WiFi.macAddress())) {
+    http.POST((uint8_t *) nullptr, 0);
+    http.end();
+  }
+}
+
+// Fetches at most one command for this node per call. The first call starts from the
+// beginning of the log: only this node's commands match, and the bus has already dropped
+// any past their two-minute ttl, so a reboot replays the latest charger state instead of
+// waiting up to five minutes for the next refresh.
+void pollCommands() {
+  static bool haveCursor = false;
+  static String cursor;
+  if (WiFi.status() != WL_CONNECTED || commandPending) {
     return;
   }
-  uint8_t copied = length < COMMAND_BYTES - 1 ? length : COMMAND_BYTES - 1;
-  memcpy(commandText, data, copied);
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  String mac = WiFi.macAddress();
+  String url = busUrl("/commands/next?gw=") + mac + "&dst=" + mac + "&since="
+             + (haveCursor ? cursor : String("0"));
+  if (!http.begin(client, url)) {
+    return;
+  }
+  const char *wanted[] = {COMMAND_ID_HEADER, COMMAND_LAST_ID_HEADER};
+  http.collectHeaders(wanted, sizeof(wanted) / sizeof(wanted[0]));
+  if (http.GET() != HTTP_STATUS_OK) {
+    http.end();
+    return;
+  }
+  String body = http.getString();
+  String commandId = http.header(COMMAND_ID_HEADER);
+  String lastId = http.header(COMMAND_LAST_ID_HEADER);
+  http.end();
+  // `since` is exclusive. After a command, carry on from it; after an empty answer, from
+  // the end of the log -- nothing before that is addressed to this node.
+  if (commandId.length() > 0) {
+    cursor = commandId;
+    haveCursor = true;
+  } else if (lastId.length() > 0) {
+    cursor = lastId;
+    haveCursor = true;
+  }
+  if (commandId.length() == 0 || body.length() == 0) {
+    return;
+  }
+  size_t copied = body.length() < COMMAND_BYTES - 1 ? body.length() : COMMAND_BYTES - 1;
+  memcpy(commandText, body.c_str(), copied);
   commandText[copied] = '\0';
   commandPending = true;
+  reportCommand(commandId);
 }
 
 void releaseCharger() {
@@ -255,7 +337,7 @@ void cutCharger() {
   chargerCut = true;
 }
 
-// Acts on a command handed over by onReceive(), and applies the failsafe.
+// Acts on a command handed over by pollCommands(), and applies the failsafe.
 void serviceCharger(unsigned long now) {
   if (commandPending) {
     const char *key = strstr(commandText, "\"charger\"");
@@ -591,13 +673,11 @@ void buildFrame() {
 void sendAttempt() {
   // Rebuilt every attempt, because the attempt number is part of what goes on air.
   buildFrame();
-  ackArrived = false;
   sentAt = millis();
-  if (esp_now_send(gatewayMac, (uint8_t *) framePayload, frameLength) != ESPNOW_OK) {
-    // Not even queued: treat it as a failed attempt so the backoff still applies.
-    ackSuccess = false;
-    ackArrived = true;
-  }
+  // Synchronous: the HTTP status is the acknowledgement, so it has arrived by the time the
+  // request returns, and the retry state machine below runs unchanged.
+  ackSuccess = postFrame();
+  ackArrived = true;
   txState = TX_WAIT_ACK;
 }
 
@@ -650,29 +730,16 @@ void serviceTransmit(unsigned long now) {
   }
 }
 
-void startRadio() {
+void startWifi() {
   // Nothing about the radio goes to flash. The ESP8266 core saves WiFi settings to flash
   // on every mode/config call by default, and a flash write interrupted by a brownout is
   // how the C3 node ended up in a state only a reflash could clear.
   WiFi.persistent(false);
-  // This board used to join the house WiFi, and WiFi.begin() saved those credentials to
-  // flash. The SDK reconnects to them by itself at every boot, before setup() runs, and
-  // after a disconnect it keeps trying -- scanning channel after channel, so the radio is
-  // almost never on the one the gateway listens on and ESP-NOW frames simply vanish. Turn
-  // reconnection off and replace the network with an empty one, both in RAM only.
-  WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_STA);
-  wifi_station_disconnect();
-  struct station_config nothing = {};
-  wifi_station_set_config_current(&nothing);
-  wifi_set_channel(ESPNOW_CHANNEL);
-
-  esp_now_init();
-  // COMBO, not CONTROLLER: it sends readings AND receives charger commands.
-  esp_now_set_self_role(ESP_NOW_ROLE_COMBO);
-  esp_now_register_send_cb(onSent);
-  esp_now_register_recv_cb(onReceive);
-  esp_now_add_peer(gatewayMac, ESP_NOW_ROLE_COMBO, ESPNOW_CHANNEL, NULL, 0);
+  // The SDK re-associates by itself after the router restarts or the link drops.
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.waitForConnectResult(WIFI_CONNECT_WAIT_MS);
 }
 
 void setup() {
@@ -682,9 +749,10 @@ void setup() {
   // sensor never hears it. Without it a node that is silent on the radio is undebuggable.
   Serial.setRxBufferSize(PMS_RX_BUFFER_BYTES);
   Serial.begin(PMS_BAUD);
-  startRadio();
-  Serial.printf("\ndust node %s, ESP-NOW channel %u\n", WiFi.macAddress().c_str(),
-                wifi_get_channel());
+  startWifi();
+  Serial.printf("\ndust node %s, WiFi %s, %s, channel %u\n", WiFi.macAddress().c_str(),
+                WiFi.status() == WL_CONNECTED ? "connected" : "NOT connected",
+                WiFi.localIP().toString().c_str(), wifi_get_channel());
   cycleStartedAt = millis();
   // Search the bus and start the first conversion now, so the first frame already has
   // temperatures rather than waiting a cycle for them.
@@ -706,8 +774,11 @@ void loop() {
     backoffMs = RETRY_BACKOFF_FIRST_MS;
     readingStartedAt = now;
     sendAttempt();
-    // The next reading's conversion runs while this one is being delivered.
-    startConversion(now);
+    pollCommands();
+    // Timed from millis(), not `now`: the two HTTP requests above block for hundreds of
+    // milliseconds, and a measurement stamped with the earlier time was read back before it
+    // finished -- the AHT10 answered busy and was dropped from five frames in six.
+    startConversion(millis());
     return;
   }
   serviceTransmit(now);

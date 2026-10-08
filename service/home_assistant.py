@@ -1257,7 +1257,11 @@ class ChargerController(threading.Thread):
         self._send(state)
 
     def _send(self, state):
-        query = urllib.parse.urlencode({"dst": self.node, "ttl": CHARGER_COMMAND_TTL_SECONDS})
+        # gw is the node itself: it fetches its own commands over WiFi, and a command with a
+        # gateway named is skipped by every other gateway, so the watchdog does not also
+        # relay it over ESP-NOW.
+        query = urllib.parse.urlencode({"dst": self.node, "gw": self.node,
+                                        "ttl": CHARGER_COMMAND_TTL_SECONDS})
         request = urllib.request.Request(
             "%s/commands?%s" % (self.upstream, query),
             data=json.dumps({"charger": state}).encode("utf-8"),

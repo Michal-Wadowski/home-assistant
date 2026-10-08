@@ -7,3 +7,6 @@ build/
 # Python bytecode from running the service or its tests locally
 __pycache__/
 *.pyc
+
+# WiFi credentials for the sketches
+sensor/*/Secrets.h
