@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Dom</title>
+<style>
+  /* Read from the couch, a few metres away: few things, big, and colour first. Every colour
+     has a word next to it, because a colour alone is ambiguous and an icon alone more so.
+     Sized from the viewport, so the Fire HD 8's 960x600 CSS px and anything else both fit
+     without scrolling. Nothing here is clickable. */
+  :root {
+    --bg: #000;
+    --surface: #0c0e11;
+    --text: #f3f5f8;
+    --soft: #c3c9d2;
+    --muted: #7d8592;
+    --good: #4ade80;
+    --ok: #2dd4bf;
+    --warn: #fbbf24;
+    --bad: #f87171;
+    --alert: #fb923c;
+    --info: #93c5fd;
+    --rain: #5aa9ff;
+    --accent: #93c5fd;
+    /* European Air Quality Index bands, coloured green to purple. */
+    --air-1: #6bc926;
+    --air-2: #d1cf1e;
+    --air-3: #efbb0f;
+    --air-4: #ef7120;
+    --air-5: #ef2a36;
+    --air-6: #b00057;
+    font-size: min(2.75vh, 1.75vw);
+  }
+  @media (orientation: portrait) { :root { font-size: min(1.9vh, 2.9vw); } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  body {
+    font-family: Roboto, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-user-select: none; user-select: none; cursor: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  svg { display: block; }
+  #fx { position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+  .shell {
+    position: relative; z-index: 1;
+    height: 100%; padding: 1.1rem 1.3rem 1.1rem;
+    display: flex; flex-direction: column; gap: 0.9rem;
+    transition: filter 4s ease, transform 2s ease;
+  }
+
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; min-height: 1.9rem; }
+  .when { display: flex; align-items: baseline; gap: 1.1rem; min-width: 0; }
+  /* Fixed-width digits, so the seconds ticking over never shift the date beside them. */
+  #clock { font-size: 1.9rem; font-weight: 500; font-variant-numeric: tabular-nums;
+           letter-spacing: 0.02em; }
+  #clock .sec { font-size: 0.62em; }
+  #date { font-size: 1.45rem; color: var(--soft); letter-spacing: 0.01em; }
+  #special { font-size: 1.45rem; color: var(--accent); font-weight: 500; white-space: nowrap; }
+  #offline { font-size: 0.9rem; color: var(--muted); display: none; }
+  #offline.on { display: inline; }
+
+  main {
+    flex: 1; min-height: 0;
+    display: grid; gap: 0.9rem;
+    /* Outside and what comes from it -- the forecast, then the window -- and the room last. */
+    grid-template-columns: 1fr 1.18fr 0.82fr 1fr;
+    grid-template-areas: "out wx win liv";
+  }
+  @media (orientation: portrait) {
+    main { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr auto auto;
+           grid-template-areas: "out liv" "wx wx" "win win"; }
+    .temp { font-size: 5.4rem; margin-bottom: 1rem; }
+    #weather { flex-direction: row; gap: 1rem; }
+    #window { flex-direction: row; text-align: left; gap: 1.2rem; }
+    #window .art { width: 5.5rem; height: 5.5rem; flex: none; }
+    .wx-row + .wx-row { border-top: 0; border-left: 1px solid #1c2026; padding-left: 1rem; }
+    footer { flex-direction: column; }
+    .chip { flex: none; }
+  }
+  .tile {
+    background: var(--surface); border-radius: 1.4rem; padding: 1.1rem 1.2rem;
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+  }
+  #outside { grid-area: out; }
+  #living { grid-area: liv; }
+  #window { grid-area: win; }
+  #weather { grid-area: wx; }
+
+  .tile-label { display: flex; align-items: center; gap: 0.45rem; font-size: 1.15rem; color: var(--muted);
+                text-transform: uppercase; letter-spacing: 0.08em; font-weight: 500; }
+  .tile-label svg { width: 1.3rem; height: 1.3rem; }
+
+  .temp { font-size: 6.4rem; font-weight: 300; line-height: 1; margin: 0.6rem 0 0; letter-spacing: -0.03em; white-space: nowrap; }
+  .temp .frac { font-size: 0.42em; letter-spacing: 0; color: var(--soft); }
+  .unknown { color: var(--muted); }
+
+  .readings { margin-top: auto; display: flex; flex-direction: column; gap: 0.8rem; }
+  .air { display: flex; align-items: center; gap: 0.8rem; }
+  .disc { flex: none; width: 3.5rem; height: 3.5rem; border-radius: 50%; display: grid; place-items: center;
+          color: #0b0c0e; font-weight: 700; font-size: 1.35rem; box-shadow: 0 0 1.4rem -0.3rem var(--glow, transparent); }
+  .caption { font-size: 0.95rem; color: var(--muted); line-height: 1.15; }
+  .word { font-size: 1.6rem; font-weight: 500; line-height: 1.15; }
+  .humidity { display: flex; align-items: center; gap: 0.8rem; }
+  .humidity .drop { width: 3.5rem; height: 3.5rem; display: grid; place-items: center; }
+  .humidity .drop svg { width: 2.4rem; height: 2.4rem; }
+  .humidity .value { font-size: 1.9rem; font-weight: 400; }
+
+  #window { align-items: center; justify-content: center; text-align: center; gap: 0.7rem;
+            background: linear-gradient(180deg, var(--tone-wash, transparent), var(--surface) 70%), var(--surface); }
+  #window .art { width: 7.5rem; height: 7.5rem; color: var(--tone); }
+  #window .title { font-size: 1.45rem; font-weight: 600; line-height: 1.15; color: var(--tone); margin-bottom: 0.4rem; }
+  #window .detail { font-size: 1.1rem; color: var(--soft); }
+  .flow { stroke-dasharray: 6 8; animation: flow 2.4s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -28; } }
+
+  .wx-row { display: flex; align-items: center; gap: 0.9rem; flex: 1; min-height: 0; }
+  .wx-row + .wx-row { border-top: 1px solid #1c2026; }
+  .wx-icon { width: 4.4rem; height: 4.4rem; flex: none; }
+  .wx-label { font-size: 1.05rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; font-weight: 500; }
+  .wx-temps { font-size: 2.6rem; font-weight: 400; line-height: 1.1; white-space: nowrap; }
+  .wx-temps .low { color: var(--muted); font-size: 0.75em; }
+  .wx-note { display: flex; align-items: center; gap: 0.4rem; font-size: 1.1rem; color: var(--soft); margin-top: 0.15rem; white-space: nowrap; }
+  .wx-note svg { width: 1.25rem; height: 1.25rem; flex: none; }
+  .wx-note.rain { color: var(--rain); }
+
+  footer { display: flex; gap: 0.8rem; flex-wrap: nowrap; overflow: hidden; }
+  footer:empty { display: none; }
+  .chip { display: flex; align-items: center; gap: 0.75rem; background: var(--surface); border-radius: 1.2rem;
+          padding: 0.65rem 1.1rem 0.65rem 0.7rem; min-width: 0; flex: 0 1 33%;
+          box-shadow: inset 0 0 0 1px var(--tone-edge); }
+  .chip .badge { flex: none; width: 2.7rem; height: 2.7rem; border-radius: 0.9rem; display: grid; place-items: center;
+                 background: var(--tone-wash); color: var(--tone); }
+  .chip .badge svg { width: 1.6rem; height: 1.6rem; }
+  .chip .text { min-width: 0; }
+  .chip .title { font-size: 1.2rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip .detail { font-size: 0.98rem; color: var(--soft); line-height: 1.2; }
+
+  /* Evening and night. The light sensor decides when there is one, the sun otherwise. */
+  body.evening .shell { filter: brightness(0.82) sepia(0.12); }
+  body.night .shell { filter: brightness(0.4) sepia(0.2); }
+
+  /* Festive. */
+  #garland { position: fixed; top: 0; left: 0; right: 0; height: 0.9rem; z-index: 3; display: none;
+             justify-content: space-around; pointer-events: none; }
+  body.christmas #garland { display: flex; }
+  #garland i { width: 0.55rem; height: 0.75rem; border-radius: 50%; margin-top: 0.15rem; animation: twinkle 3s ease-in-out infinite; }
+  @keyframes twinkle { 50% { opacity: 0.25; } }
+  .bat { position: fixed; z-index: 3; font-size: 2.4rem; pointer-events: none; left: -4rem;
+         animation: bat 11s linear forwards; filter: brightness(0.75); }
+  @keyframes bat {
+    25% { transform: translate(28vw, -6vh) scaleX(-1) rotate(-8deg); }
+    50% { transform: translate(55vw, 4vh) scaleX(-1) rotate(6deg); }
+    75% { transform: translate(80vw, -5vh) scaleX(-1) rotate(-6deg); }
+    100% { transform: translate(110vw, 2vh) scaleX(-1); }
+  }
+  #countdown { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 4; display: none; place-items: center; pointer-events: none;
+               font-size: 14rem; font-weight: 200; color: #fff; text-shadow: 0 0 3rem var(--accent); background: rgba(0, 0, 0, 0.55); }
+  #countdown.on { display: grid; }
+</style>
+</head>
+<body>
+<canvas id="fx"></canvas>
+<div id="garland"></div>
+<div id="countdown"></div>
+<div class="shell" id="shell">
+  <header>
+    <div id="date"></div>
+    <div class="when"><span><span id="offline">● brak połączenia&nbsp;&nbsp;</span><span
+      id="special"></span></span><div id="clock"></div></div>
+  </header>
+  <main>
+    <section class="tile" id="outside"></section>
+    <section class="tile" id="weather"></section>
+    <section class="tile" id="window"></section>
+    <section class="tile" id="living"></section>
+  </main>
+  <footer id="chips"></footer>
+</div>
+<script>
+"use strict";
+
+const BOARD_URL = "../board";
+const TABLET_URL = "../tablet";
+const REFRESH_MS = 60 * 1000;
+const OFFLINE_AFTER_MS = 10 * 60 * 1000;
+const LIGHT_POLL_MS = 15 * 1000;
+const SHIFT_EVERY_MS = 3 * 60 * 1000;
+const BATTERY_REPORT_MS = 60 * 1000;
+// Reloaded once a night, so an edit to this page reaches the kiosk without anyone touching it.
+const RELOAD_HOUR = 4;
+const MS_PER_HOUR = 3600 * 1000;
+
+// Fully Kiosk's light sensor (Android's TYPE_LIGHT), in lux. A room with the lamps off reads
+// a few lux; a lit evening room tens to a hundred or so.
+const ANDROID_LIGHT_SENSOR = 5;
+const LUX_NIGHT = 3;
+const LUX_EVENING = 30;
+const LUX_SAMPLES = 5;
+// Without a light sensor: night between these hours, evening whenever the sun is down.
+const NIGHT_FROM_HOUR = 23;
+const NIGHT_UNTIL_HOUR = 6;
+// The screen itself, through Fully, on top of the page dimming; -1 hands it back to the system.
+const NIGHT_SCREEN_BRIGHTNESS = 6;
+const DEFAULT_SCREEN_BRIGHTNESS = -1;
+// A few pixels' drift, so nothing sits on the same pixels for months.
+const SHIFT_STEPS = [[0, 0], [3, 2], [-2, 3], [-3, -2], [2, -3]];
+// More than three no longer reads from the couch; the board sends them most important first.
+const MAX_CHIPS_SHOWN = 3;
+const NEW_YEAR_COUNTDOWN_FROM_HOUR = 23;
+const NEW_YEAR_FINAL_SECONDS = 60;
+const NEW_YEAR_FIREWORKS_MINUTES = 30;
+const BAT_EVERY_MS = 25 * 1000;
+const BAT_LIFETIME_MS = 12 * 1000;
+
+const REPORTS_BATTERY = new URLSearchParams(location.search).get("tablet") === "1";
+
+const AIR_WORDS = ["", "dobre", "dość dobre", "średnie", "złe", "bardzo złe", "fatalne"];
+// Mirrors the CSS tokens; tints are mixed here because the Fire's WebView predates color-mix().
+const TONES = { good: "#4ade80", ok: "#2dd4bf", warn: "#fbbf24", bad: "#f87171",
+                alert: "#fb923c", info: "#93c5fd" };
+const NEUTRAL_TONE = "#7d8592";
+const WASH_ALPHA = 0.16;
+const EDGE_ALPHA = 0.35;
+
+function tint(hex, alpha) {
+  const value = parseInt(hex.slice(1), 16);
+  return `rgba(${value >> 16}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`;
+}
+
+function toneStyle(tone) {
+  const hex = TONES[tone] || NEUTRAL_TONE;
+  return `--tone:${hex};--tone-wash:${tint(hex, WASH_ALPHA)};--tone-edge:${tint(hex, EDGE_ALPHA)}`;
+}
+const THEME_MARKS = { halloween: "🎃", christmas: "🎄", new_year_eve: "🥂", new_year: "🎆",
+                      easter: "🐣", smigus: "💦", fat_thursday: "🍩", mikolajki: "🎅",
+                      spring: "🌷" };
+const THEME_ACCENTS = { halloween: "#ff8a1f", christmas: "#ef4444", new_year_eve: "#facc15",
+                        new_year: "#facc15", easter: "#f9a8d4", smigus: "#7dd3fc",
+                        fat_thursday: "#f59e0b", mikolajki: "#ef4444", spring: "#86efac" };
+
+// --- icons ----------------------------------------------------------------------------------
+// Line icons on a 24 grid in the current colour; weather icons are drawn in colour below.
+function line(paths, extra = "") {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round" ${extra}>${paths}</svg>`;
+}
+const ICONS = {
+  tree: line('<path d="M12 22v-6"/><path d="M12 3 6 11h3l-4 6h14l-4-6h3z"/>'),
+  sofa: line('<path d="M4 11V8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3"/><path d="M2 13a2 2 0 0 1 4 0v2h12v-2a2 2 0 0 1 4 0v4H2z"/><path d="M5 17v2M19 17v2"/>'),
+  drop: line('<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>'),
+  umbrella: line('<path d="M22 12a10 10 0 0 0-20 0z"/><path d="M12 12v7a2 2 0 0 0 4 0"/>'),
+  snowflake: line('<path d="M12 2v20M4.9 6.5l14.2 11M19.1 6.5 4.9 17.5"/><path d="m9 4 3 2 3-2M9 20l3-2 3 2"/>'),
+  sunset: line('<path d="M17 18a5 5 0 0 0-10 0"/><path d="M12 9V3M8 6l4 3 4-3"/><path d="M2 18h20M5 22h14"/>'),
+  "school-off": line('<path d="M5 10a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z"/><path d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6"/><path d="M9 15h6"/>'),
+  test: line('<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/><path d="M14 6l3 3"/>'),
+  holiday: line('<path d="M5 21V4"/><path d="M5 4h12l-2 4 2 4H5"/>'),
+  shop: line('<circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2 3h3l2.6 12.2a1.5 1.5 0 0 0 1.5 1.2h8.6a1.5 1.5 0 0 0 1.5-1.2L21 7H6"/>'),
+  clock: line('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  storm: line('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
+  wind: line('<path d="M3 8h10a3 3 0 1 0-3-3"/><path d="M3 16h14a3 3 0 1 1-3 3"/><path d="M3 12h17"/>'),
+  heat: line('<path d="M14 14.8V4.5a2 2 0 0 0-4 0v10.3a4 4 0 1 0 4 0z"/><path d="M12 9v7"/>'),
+  frost: line('<path d="M12 2v20M4.9 6.5l14.2 11M19.1 6.5 4.9 17.5"/><path d="m9 4 3 2 3-2M9 20l3-2 3 2"/>'),
+  pollen: line('<circle cx="12" cy="12" r="2.5"/><circle cx="12" cy="5" r="2.5"/><circle cx="12" cy="19" r="2.5"/><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/>'),
+};
+
+const SUN = "#ffc83d", MOON = "#e9dca6", CLOUD = "#aab4c2", DARK_CLOUD = "#7b8594",
+      RAIN = "#5aa9ff", SNOW = "#ffffff", BOLT = "#ffd54a";
+
+function sunShape(x, y, r) {
+  const rays = [0, 45, 90, 135, 180, 225, 270, 315].map((angle) => {
+    const a = angle * Math.PI / 180;
+    return `<line x1="${x + Math.cos(a) * (r + 4)}" y1="${y + Math.sin(a) * (r + 4)}"
+                  x2="${x + Math.cos(a) * (r + 9)}" y2="${y + Math.sin(a) * (r + 9)}"/>`;
+  }).join("");
+  return `<g stroke="${SUN}" stroke-width="3.2" stroke-linecap="round">${rays}</g>
+          <circle cx="${x}" cy="${y}" r="${r}" fill="${SUN}"/>`;
+}
+function moonShape(x, y, r) {
+  return `<path d="M${x + r * 0.35} ${y - r} a${r} ${r} 0 1 0 ${r * 0.65} ${r * 1.55}
+                   a${r * 0.8} ${r * 0.8} 0 0 1 -${r * 0.65} -${r * 1.55}z" fill="${MOON}"/>`;
+}
+const CLOUD_PATH = "M20 48h26a9 9 0 0 0 0-18 13 13 0 0 0-25-4 10 10 0 0 0-1 22z";
+
+// WMO weather codes, as Open-Meteo reports them.
+function weatherIcon(code, night) {
+  const sky = night ? moonShape(26, 24, 12) : sunShape(26, 24, 10);
+  const cloud = (fill, dy = 0) => `<path d="${CLOUD_PATH}" fill="${fill}" transform="translate(0 ${dy})"/>`;
+  let body;
+  if (code === 0 || code === 1 || code == null) {
+    body = night ? moonShape(30, 30, 18) : sunShape(32, 32, 13);
+  } else if (code === 2) {
+    body = sky + cloud(CLOUD, 4);
+  } else if (code === 3) {
+    body = cloud(CLOUD, -2);
+  } else if (code === 45 || code === 48) {
+    body = cloud(DARK_CLOUD, -8) + `<g stroke="${CLOUD}" stroke-width="3.5" stroke-linecap="round">
+             <line x1="12" y1="48" x2="52" y2="48"/><line x1="18" y1="56" x2="46" y2="56"/></g>`;
+  } else if (code >= 51 && code <= 57) {
+    body = cloud(CLOUD, -8) + `<g fill="${RAIN}"><circle cx="24" cy="50" r="2.2"/>
+             <circle cx="34" cy="54" r="2.2"/><circle cx="44" cy="50" r="2.2"/></g>`;
+  } else if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) {
+    body = (code >= 80 ? sky : "") + cloud(DARK_CLOUD, -8)
+         + `<g stroke="${RAIN}" stroke-width="3.2" stroke-linecap="round">
+             <line x1="24" y1="46" x2="20" y2="56"/><line x1="34" y1="46" x2="30" y2="58"/>
+             <line x1="44" y1="46" x2="40" y2="56"/></g>`;
+  } else if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
+    body = cloud(CLOUD, -8) + `<g fill="${SNOW}"><circle cx="22" cy="50" r="2.6"/>
+             <circle cx="33" cy="56" r="2.6"/><circle cx="44" cy="50" r="2.6"/><circle cx="28" cy="60" r="2"/></g>`;
+  } else if (code >= 95) {
+    body = cloud(DARK_CLOUD, -8) + `<path d="M34 40 25 54h8l-3 9 10-14h-8z" fill="${BOLT}"/>`;
+  } else {
+    body = cloud(CLOUD, -2);
+  }
+  return `<svg viewBox="0 0 64 64">${body}</svg>`;
+}
+
+// The living-room window, drawn in the advice's colour: shut, tilted or open.
+function windowArt(state, night) {
+  const pane = 'fill="currentColor" fill-opacity="0.13"';
+  const frame = `<rect x="14" y="8" width="72" height="92" rx="4" fill="none" stroke="currentColor" stroke-width="4"/>
+                 <line x1="6" y1="104" x2="94" y2="104" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>`;
+  const left = `<rect x="19" y="13" width="28" height="82" rx="2" ${pane}/>`;
+  const moon = night ? `<path d="M30 22a8 8 0 1 0 9 11 6.5 6.5 0 0 1-9-11z" fill="${MOON}"/>` : "";
+  let right;
+  if (state === "open") {
+    right = `<polygon points="86,13 104,4 104,108 86,95" ${pane} stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+             <g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" class="flow">
+               <path d="M55 32q8-6 16 0t16 0"/><path d="M55 54q8-6 16 0t16 0"/><path d="M55 76q8-6 16 0t16 0"/></g>`;
+  } else if (state === "tilt") {
+    right = `<polygon points="56,22 80,22 81,95 53,95" ${pane} stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+             <path d="M58 16q5-4 10 0t10 0" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" class="flow"/>`;
+  } else {
+    right = `<rect x="53" y="13" width="28" height="82" rx="2" ${pane}/>
+             <line x1="50" y1="8" x2="50" y2="100" stroke="currentColor" stroke-width="4"/>
+             <rect x="55" y="48" width="4" height="12" rx="2" fill="currentColor"/>`;
+  }
+  return `<svg viewBox="0 0 108 112">${frame}${left}${right}${moon}</svg>`;
+}
+
+// --- formatting -----------------------------------------------------------------------------
+function temperature(value, decimals) {
+  if (value == null) return '<span class="unknown">—</span>';
+  const fixed = Math.abs(value).toFixed(decimals).split(".");
+  const sign = value < 0 && Number(fixed.join(".")) !== 0 ? "−" : "";
+  return `${sign}${fixed[0]}<span class="frac">${fixed[1] ? "," + fixed[1] : ""}°</span>`;
+}
+
+function round(value) {
+  if (value == null) return "—";
+  const rounded = Math.round(value);
+  return (rounded < 0 ? "−" : "") + Math.abs(rounded);
+}
+
+function escapeText(text) {
+  return String(text == null ? "" : text).replace(/[&<>"]/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+function airBlock(air) {
+  if (!air) {
+    return `<div class="air"><div class="disc" style="background:#2a2f37;color:var(--muted)">?</div>
+            <div><div class="caption">powietrze</div><div class="word unknown">brak danych</div></div></div>`;
+  }
+  const colour = `var(--air-${air.band})`;
+  return `<div class="air"><div class="disc" style="background:${colour};--glow:${colour}">${air.value}</div>
+          <div><div class="caption">powietrze</div>
+          <div class="word" style="color:${colour}">${AIR_WORDS[air.band]}</div></div></div>`;
+}
+
+const HUMIDITY_WORDS = { dry: ["sucho", "var(--warn)"], humid: ["wilgotno", "var(--rain)"] };
+
+function humidityBlock(living) {
+  const [word, colour] = HUMIDITY_WORDS[living.humidity_state] || ["wilgotność", "var(--muted)"];
+  const tint = HUMIDITY_WORDS[living.humidity_state] ? colour : "var(--rain)";
+  return `<div class="humidity"><div class="drop" style="color:${tint}">${ICONS.drop}</div>
+          <div><div class="caption" style="color:${colour}">${word}</div>
+          <div class="value">${living.humidity == null ? "—" : Math.round(living.humidity) + "%"}</div></div></div>`;
+}
+
+// --- rendering ------------------------------------------------------------------------------
+function renderPlace(id, label, icon, temp, extra) {
+  document.getElementById(id).innerHTML =
+    `<div class="tile-label">${icon}${label}</div>
+     <div class="temp">${temperature(temp, 1)}</div>
+     <div class="readings">${extra}</div>`;
+}
+
+function renderWindow(advice) {
+  const tile = document.getElementById("window");
+  if (!advice) {
+    tile.style.cssText = toneStyle(null);
+    tile.innerHTML = `<div class="art">${windowArt("closed", false)}</div>
+                      <div class="title">Okno</div><div class="detail">brak danych o smogu</div>`;
+    return;
+  }
+  tile.style.cssText = toneStyle(advice.level);
+  tile.innerHTML = `<div class="art">${windowArt(advice.state, advice.night)}</div>
+                    <div><div class="title">${escapeText(advice.title)}</div>
+                    <div class="detail">${escapeText(advice.detail)}</div></div>`;
+}
+
+function renderWeather(periods) {
+  const tile = document.getElementById("weather");
+  if (!periods || !periods.length) {
+    tile.innerHTML = '<div class="tile-label">Pogoda</div><div class="wx-note">brak prognozy</div>';
+    return;
+  }
+  tile.innerHTML = periods.map((period) => {
+    const temps = period.max == null
+      ? `<span class="low">min</span> ${round(period.min)}°`
+      : `${round(period.max)}° <span class="low">${round(period.min)}°</span>`;
+    const notes = [];
+    if (period.precipitation) {
+      const icon = /śnieg|sypie/.test(period.precipitation) ? ICONS.snowflake : ICONS.umbrella;
+      notes.push(`<div class="wx-note rain">${icon}${escapeText(period.precipitation)}</div>`);
+    }
+    if (period.sunset) notes.push(`<div class="wx-note">${ICONS.sunset}zachód ${period.sunset}</div>`);
+    return `<div class="wx-row"><div class="wx-icon">${weatherIcon(period.code, period.night)}</div>
+            <div><div class="wx-label">${escapeText(period.label)}</div>
+            <div class="wx-temps">${temps}</div>${notes.join("")}</div></div>`;
+  }).join("");
+}
+
+function renderChips(chips) {
+  document.getElementById("chips").innerHTML = (chips || []).slice(0, MAX_CHIPS_SHOWN).map((chip) => {
+    const details = [chip.detail, chip.note].filter(Boolean).map(escapeText).join(" · ");
+    return `<div class="chip ${chip.tone}" style="${toneStyle(chip.tone)}">
+            <div class="badge">${ICONS[chip.icon] || ""}</div>
+            <div class="text"><div class="title">${escapeText(chip.title)}</div>
+            ${details ? `<div class="detail">${details}</div>` : ""}</div></div>`;
+  }).join("");
+}
+
+function renderHeader(today, theme) {
+  document.getElementById("date").textContent = today.label;
+  const mark = THEME_MARKS[theme];
+  document.getElementById("special").textContent =
+    today.special ? (mark ? mark + " " : "") + today.special : "";
+  document.documentElement.style.setProperty("--accent", THEME_ACCENTS[theme] || "var(--info)");
+}
+
+let board = null;
+let lastSuccess = Date.now();
+
+function render() {
+  if (!board) return;
+  renderHeader(board.today, board.theme);
+  renderPlace("outside", "Na dworze", ICONS.tree, board.outside.temperature, airBlock(board.outside.air));
+  renderPlace("living", "Salon", ICONS.sofa, board.living.temperature,
+              airBlock(board.living.air) + humidityBlock(board.living));
+  renderWindow(board.window);
+  renderWeather(board.weather);
+  renderChips(board.chips);
+  effects.configure(board);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch(BOARD_URL, { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    board = await response.json();
+    lastSuccess = Date.now();
+    render();
+  } catch (error) {
+    // The last board stays up; a short outage should not blank the wall.
+  }
+  document.getElementById("offline").classList.toggle("on", Date.now() - lastSuccess > OFFLINE_AFTER_MS);
+}
+
+// --- day, evening, night --------------------------------------------------------------------
+const luxReadings = [];
+
+function readLux() {
+  try {
+    if (window.fully && typeof window.fully.getSensorValue === "function") {
+      const value = Number(window.fully.getSensorValue(ANDROID_LIGHT_SENSOR));
+      if (isFinite(value) && value >= 0) return value;
+    }
+  } catch (error) { /* no sensor: fall back to the sun */ }
+  return null;
+}
+
+function median(values) {
+  const sorted = values.slice().sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function daypart() {
+  const lux = readLux();
+  if (lux != null) {
+    luxReadings.push(lux);
+    if (luxReadings.length > LUX_SAMPLES) luxReadings.shift();
+    const level = median(luxReadings);
+    return level < LUX_NIGHT ? "night" : level < LUX_EVENING ? "evening" : "day";
+  }
+  const now = new Date();
+  const seconds = now.getTime() / 1000;
+  const sun = (board && board.sun) || {};
+  if (now.getHours() >= NIGHT_FROM_HOUR || now.getHours() < NIGHT_UNTIL_HOUR) return "night";
+  if ((sun.sunset && seconds > sun.sunset) || (sun.sunrise && seconds < sun.sunrise)) return "evening";
+  return "day";
+}
+
+let currentPart = null;
+
+function applyDaypart() {
+  const part = daypart();
+  if (part === currentPart) return;
+  currentPart = part;
+  document.body.classList.remove("day", "evening", "night");
+  document.body.classList.add(part);
+  try {
+    if (window.fully && typeof window.fully.setScreenBrightness === "function") {
+      window.fully.setScreenBrightness(part === "night" ? NIGHT_SCREEN_BRIGHTNESS : DEFAULT_SCREEN_BRIGHTNESS);
+    }
+  } catch (error) { /* the page dims itself anyway */ }
+  effects.configure(board);
+}
+
+let shiftIndex = 0;
+function shiftPixels() {
+  shiftIndex = (shiftIndex + 1) % SHIFT_STEPS.length;
+  const [x, y] = SHIFT_STEPS[shiftIndex];
+  document.getElementById("shell").style.transform = `translate(${x}px, ${y}px)`;
+}
+
+// --- festive effects ------------------------------------------------------------------------
+// One canvas, a handful of particles, 30 frames a second at most: a Fire HD 8 has little CPU
+// to spare and the page runs all day. Off at night, except the New Year's fireworks.
+const effects = (() => {
+  const canvas = document.getElementById("fx");
+  const context = canvas.getContext("2d");
+  const FRAME_MS = 1000 / 30;
+  const SNOW_FLAKES = { festive: 70, weather: 35 };
+  const DROPS = 40;
+  const EGGS = 10;
+  const EGG_COLOURS = ["#f9a8d4", "#a5f3fc", "#fde68a", "#bbf7d0", "#c4b5fd"];
+  const FIREWORK_COLOURS = ["#facc15", "#f87171", "#60a5fa", "#4ade80", "#e879f9", "#ffffff"];
+  const FIREWORK_SPARKS = 46;
+  const FIREWORK_CHANCE = 0.035;
+  const GRAVITY = 0.035;
+  const GARLAND_LIGHTS = 22;
+  const GARLAND_COLOURS = ["#ef4444", "#facc15", "#22c55e", "#3b82f6"];
+  let particles = [];
+  let mode = null;
+  let running = false;
+  let lastFrame = 0;
+  let batTimer = null;
+
+  function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+  }
+
+  function spawn(kind, fresh) {
+    const w = canvas.width, h = canvas.height;
+    if (kind === "snow") {
+      return { kind, x: Math.random() * w, y: fresh ? -10 : Math.random() * h,
+               r: 1 + Math.random() * 2.6, vy: 0.4 + Math.random() * 0.8, phase: Math.random() * 6 };
+    }
+    if (kind === "drop") {
+      return { kind, x: Math.random() * w, y: fresh ? -20 : Math.random() * h,
+               vy: 4 + Math.random() * 4, len: 8 + Math.random() * 10 };
+    }
+    return { kind, x: Math.random() * w, y: fresh ? h + 30 : Math.random() * h,
+             vy: -(0.25 + Math.random() * 0.35), r: 9 + Math.random() * 7,
+             colour: EGG_COLOURS[Math.floor(Math.random() * EGG_COLOURS.length)], phase: Math.random() * 6 };
+  }
+
+  function burst() {
+    const x = canvas.width * (0.15 + Math.random() * 0.7);
+    const y = canvas.height * (0.1 + Math.random() * 0.35);
+    const colour = FIREWORK_COLOURS[Math.floor(Math.random() * FIREWORK_COLOURS.length)];
+    for (let i = 0; i < FIREWORK_SPARKS; i++) {
+      const angle = (i / FIREWORK_SPARKS) * Math.PI * 2;
+      const speed = 1.5 + Math.random() * 2.5;
+      particles.push({ kind: "spark", x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+                       life: 1, colour });
+    }
+  }
+
+  function step(now) {
+    if (!running) return;
+    requestAnimationFrame(step);
+    if (now - lastFrame < FRAME_MS) return;
+    lastFrame = now;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    if (mode === "fireworks" && Math.random() < FIREWORK_CHANCE) burst();
+    const kept = [];
+    for (const p of particles) {
+      if (p.kind === "snow") {
+        p.y += p.vy; p.phase += 0.02; p.x += Math.sin(p.phase) * 0.4;
+        context.fillStyle = "rgba(255,255,255,0.5)";
+        context.beginPath(); context.arc(p.x, p.y, p.r, 0, Math.PI * 2); context.fill();
+        kept.push(p.y > canvas.height + 10 ? spawn("snow", true) : p);
+      } else if (p.kind === "drop") {
+        p.y += p.vy;
+        context.strokeStyle = "rgba(125,211,252,0.6)"; context.lineWidth = 2;
+        context.beginPath(); context.moveTo(p.x, p.y); context.lineTo(p.x - 1, p.y + p.len); context.stroke();
+        kept.push(p.y > canvas.height ? spawn("drop", true) : p);
+      } else if (p.kind === "egg") {
+        p.y += p.vy; p.phase += 0.015;
+        context.save(); context.translate(p.x + Math.sin(p.phase) * 6, p.y);
+        context.rotate(Math.sin(p.phase) * 0.25);
+        context.globalAlpha = 0.5; context.fillStyle = p.colour;
+        context.beginPath(); context.ellipse(0, 0, p.r * 0.75, p.r, 0, 0, Math.PI * 2); context.fill();
+        context.restore();
+        kept.push(p.y < -30 ? spawn("egg", true) : p);
+      } else if (p.kind === "spark") {
+        p.x += p.vx; p.y += p.vy; p.vy += GRAVITY; p.vx *= 0.985; p.life -= 0.013;
+        if (p.life > 0) {
+          context.globalAlpha = p.life; context.fillStyle = p.colour;
+          context.fillRect(p.x, p.y, 2.5, 2.5); context.globalAlpha = 1;
+          kept.push(p);
+        }
+      }
+    }
+    particles = kept;
+  }
+
+  function flyBat() {
+    const bat = document.createElement("div");
+    bat.className = "bat";
+    bat.textContent = "🦇";
+    bat.style.top = (10 + Math.random() * 60) + "vh";
+    document.body.appendChild(bat);
+    setTimeout(() => bat.remove(), BAT_LIFETIME_MS);
+  }
+
+  function wantedMode(data, night) {
+    if (!data) return null;
+    const now = new Date();
+    if (data.theme === "new_year" && now.getHours() === 0 && now.getMinutes() < NEW_YEAR_FIREWORKS_MINUTES) {
+      return "fireworks";
+    }
+    if (night) return null;
+    if (data.theme === "christmas") return "snow-festive";
+    if (data.theme === "easter") return "eggs";
+    if (data.theme === "smigus") return "drops";
+    if (data.snowing) return "snow-weather";
+    return null;
+  }
+
+  function buildGarland() {
+    const garland = document.getElementById("garland");
+    garland.innerHTML = Array.from({ length: GARLAND_LIGHTS }, (_, i) =>
+      `<i style="background:${GARLAND_COLOURS[i % GARLAND_COLOURS.length]};animation-delay:${(i % 5) * 0.6}s"></i>`).join("");
+  }
+
+  function configure(data) {
+    const night = currentPart === "night";
+    document.body.classList.toggle("christmas", !!data && data.theme === "christmas");
+    const halloween = !!data && data.theme === "halloween" && !night;
+    if (halloween && !batTimer) {
+      flyBat();
+      batTimer = setInterval(flyBat, BAT_EVERY_MS);
+    }
+    if (!halloween && batTimer) { clearInterval(batTimer); batTimer = null; }
+    const wanted = wantedMode(data, night);
+    if (wanted === mode) return;
+    mode = wanted;
+    particles = [];
+    if (mode === "snow-festive" || mode === "snow-weather") {
+      particles = Array.from({ length: SNOW_FLAKES[mode.slice(5)] }, () => spawn("snow", false));
+    } else if (mode === "drops") {
+      particles = Array.from({ length: DROPS }, () => spawn("drop", false));
+    } else if (mode === "eggs") {
+      particles = Array.from({ length: EGGS }, () => spawn("egg", false));
+    }
+    running = mode !== null;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    if (running) requestAnimationFrame(step);
+  }
+
+  resize();
+  buildGarland();
+  window.addEventListener("resize", resize);
+  return { configure };
+})();
+
+function twoDigits(number) {
+  return String(number).padStart(2, "0");
+}
+
+function tickClock() {
+  const now = new Date();
+  document.getElementById("clock").innerHTML = `${now.getHours()}:${twoDigits(now.getMinutes())}`
+    + `<span class="sec">:${twoDigits(now.getSeconds())}</span>`;
+}
+
+// New Year's Eve: the last hour counts down, the last minute fills the screen.
+function tickCountdown() {
+  const overlay = document.getElementById("countdown");
+  const now = new Date();
+  const eve = board && board.theme === "new_year_eve";
+  if (!eve || now.getHours() < NEW_YEAR_COUNTDOWN_FROM_HOUR) {
+    overlay.classList.remove("on");
+    if (board && board.theme === "new_year" && now.getHours() === 0
+        && now.getMinutes() < NEW_YEAR_FIREWORKS_MINUTES) {
+      overlay.textContent = String(now.getFullYear());
+      overlay.classList.add("on");
+    }
+    return;
+  }
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const left = Math.max(0, Math.ceil((midnight - now) / 1000));
+  if (left <= NEW_YEAR_FINAL_SECONDS) {
+    overlay.textContent = String(left);
+    overlay.classList.add("on");
+  } else {
+    overlay.classList.remove("on");
+    const minutes = Math.floor(left / 60), seconds = left % 60;
+    document.getElementById("special").textContent =
+      `🥂 do północy ${minutes}:${String(seconds).padStart(2, "0")}`;
+  }
+}
+
+// --- the kiosk's battery --------------------------------------------------------------------
+// Only the kiosk reports (?tablet=1): any browser opening this page would otherwise start
+// steering the tablet's charger with its own battery.
+async function readBattery() {
+  if (navigator.getBattery) {
+    const battery = await navigator.getBattery();
+    return { level: battery.level * 100, charging: battery.charging };
+  }
+  if (window.fully && typeof window.fully.getBatteryLevel === "function") {
+    return { level: Number(window.fully.getBatteryLevel()),
+             charging: typeof window.fully.isPlugged === "function" ? !!window.fully.isPlugged() : undefined };
+  }
+  return null;
+}
+
+async function reportBattery() {
+  try {
+    const reading = await readBattery();
+    if (!reading || !isFinite(reading.level)) return;
+    const body = { level: Math.round(reading.level) };
+    if (typeof reading.charging === "boolean") body.charging = reading.charging;
+    await fetch(TABLET_URL, { method: "POST", headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify(body) });
+  } catch (error) { /* the next report will try again */ }
+}
+
+function scheduleNightlyReload() {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate(), RELOAD_HOUR, 5);
+  if (next <= now) next.setDate(next.getDate() + 1);
+  setTimeout(() => location.reload(), next - now);
+}
+
+refresh().then(applyDaypart);
+setInterval(refresh, REFRESH_MS);
+setInterval(applyDaypart, LIGHT_POLL_MS);
+setInterval(shiftPixels, SHIFT_EVERY_MS);
+setInterval(tickCountdown, 1000);
+tickClock();
+setInterval(tickClock, 1000);
+scheduleNightlyReload();
+if (REPORTS_BATTERY) {
+  reportBattery();
+  setInterval(reportBattery, BATTERY_REPORT_MS);
+}
+</script>
+</body>
+</html>

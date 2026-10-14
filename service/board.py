@@ -1,0 +1,694 @@
+"""The couch board: what the tablet shows, decided here rather than in the page.
+
+Everything on the board is a judgement -- is the air good, is this a good moment to air
+the room, is tomorrow a school day, are the shops open on Sunday -- and judgements belong
+where they can be tested. The page only draws what this module returns.
+
+Pure functions only: no I/O, no clock. The caller passes `now` and the data it already
+holds (sensor means, Airly, Open-Meteo, the school diary), so every rule can be checked
+against a fixed moment.
+"""
+
+import math
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+TIMEZONE = ZoneInfo("Europe/Warsaw")
+SECONDS_PER_HOUR = 3600
+DAYS_PER_WEEK = 7
+SUNDAY = 6
+SATURDAY = 5
+
+# --- air quality: the European Air Quality Index ------------------------------------------
+# EEA's 2024 revision (ETC HE Report 2024/17, Table 5.2): hourly bands built on the WHO 2021
+# guidelines, much stricter than the CAQI Airly's app shows -- there PM2.5 of 20 is still
+# "low". Upper bound of each band in whole ug/m3: good, fair, moderate, poor, very poor;
+# anything above is extremely poor. The worse of PM2.5 and PM10 sets the band.
+EAQI_PM25_UPPER_UG = (5, 15, 50, 90, 140)
+EAQI_PM10_UPPER_UG = (15, 45, 120, 195, 270)
+EXTREME_BAND = len(EAQI_PM25_UPPER_UG) + 1
+# Indoors, where the air cleaner runs, the same six words on a much tighter scale: the first
+# three bands are the cleaner's off, low and medium (auto_cleaner.py), and 30 is already the
+# worst. PM10 is allowed twice as much, the ratio the European bands keep for good air.
+INDOOR_PM25_UPPER_UG = (5, 10, 16, 22, 29)
+INDOOR_PM10_RATIO = 2
+INDOOR_PM10_UPPER_UG = tuple(bound * INDOOR_PM10_RATIO for bound in INDOOR_PM25_UPPER_UG)
+# At or above this the window stays shut whatever the temperature: "moderate", past the WHO
+# daily PM2.5 guideline. "Poor" and worse read as bad rather than as a warning.
+SMOG_BAND = 3
+BAD_SMOG_BAND = 4
+
+# --- comfort -------------------------------------------------------------------------------
+HUMIDITY_DRY_PERCENT = 35
+HUMIDITY_HUMID_PERCENT = 60
+ROOM_TOO_WARM_C = 24
+ROOM_WARM_C = 23
+ROOM_COOL_C = 19
+# Outside counts as cooler or warmer only past this, so sensor noise cannot flip the advice.
+TEMPERATURE_MARGIN_C = 1
+# Below this outside, airing is a short burst rather than an open window.
+COLD_OUTSIDE_C = 10
+# An overnight low under this and a window left open makes a cold morning.
+COLD_NIGHT_C = 12
+# How far ahead the smog forecast is checked by day; in the evening it runs to morning.
+DAY_SMOG_HORIZON_HOURS = 3
+EVENING_ADVICE_FROM_HOUR = 20
+MORNING_HOUR = 7
+WET_MM = 0.2
+WET_PROBABILITY = 40
+RAIN_NOW_MM = 0.3
+
+# --- weather -------------------------------------------------------------------------------
+# From this hour "today" is mostly over, so the board shows the night and tomorrow instead.
+EVENING_HOUR = 18
+DAYTIME_FIRST_HOUR = 6
+DAYTIME_LAST_HOUR = 22
+STORM_CODES = (95, 96, 99)
+SNOW_CODES = (71, 73, 75, 77, 85, 86)
+STRONG_GUST_KMH = 60
+HEAT_C = 30
+FROST_C = 0
+# Frost only matters while it is still news: in deep winter every night is below zero.
+FROST_NEWS_DAY_MAX_C = 4
+FROST_FROM_HOUR = 14
+FROST_UNTIL_HOUR = 9
+# Sunset is worth a line while the days are short.
+SHORT_DAY_MONTHS = (10, 11, 12, 1, 2)
+# Grains/m3 at which each pollen counts as high.
+POLLEN_HIGH = {"alder_pollen": ("olcha", 100), "birch_pollen": ("brzoza", 100),
+               "grass_pollen": ("trawy", 50), "mugwort_pollen": ("bylica", 50),
+               "ragweed_pollen": ("ambrozja", 20)}
+
+# --- calendar ------------------------------------------------------------------------------
+WEEKDAYS = ("poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela")
+WEEKDAYS_SHORT = ("pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz.")
+MONTHS_GENITIVE = ("stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca",
+                   "sierpnia", "września", "października", "listopada", "grudnia")
+FIXED_HOLIDAYS = {
+    (1, 1): "Nowy Rok", (1, 6): "Trzech Króli", (5, 1): "Święto Pracy",
+    (5, 3): "Święto Konstytucji", (8, 15): "Wniebowzięcie NMP",
+    (11, 1): "Wszystkich Świętych", (11, 11): "Święto Niepodległości",
+    (12, 24): "Wigilia", (12, 25): "Boże Narodzenie", (12, 26): "Drugi dzień świąt",
+}
+EASTER_HOLIDAYS = {0: "Wielkanoc", 1: "Poniedziałek Wielkanocny", 49: "Zielone Świątki",
+                   60: "Boże Ciało"}
+HOLY_SATURDAY_OFFSET = -1
+FAT_THURSDAY_OFFSET = -52
+PALM_SUNDAY_OFFSET = -7
+# Trading Sundays: the last of these months, the one before Easter, and the three before
+# Christmas Eve (two until Wigilia became a day off in 2025).
+LAST_SUNDAY_TRADING_MONTHS = (1, 4, 6, 8)
+CHRISTMAS_TRADING_SUNDAYS = 3
+SHOPS_CLOSE_EARLY = "sklepy do 14:00"
+# Clocks change on the last Sunday of these months.
+DST_START_MONTH = 3
+DST_END_MONTH = 10
+CLOCK_CHANGE_NOTICE_DAYS = 3
+NOON = 12
+
+# --- school --------------------------------------------------------------------------------
+TEST_WORDS = ("sprawdzian", "kartkówk", "test", "klasówk")
+DAY_OFF_WORDS = ("wolny", "wolne")
+SCHOOL_LOOKAHEAD_DAYS = 14
+SUBJECT_SHORT = {"Język polski": "polski", "Język angielski": "angielski",
+                 "Język niemiecki": "niemiecki", "Wychowanie fizyczne": "WF"}
+MAX_TEST_CHIPS = 2
+MAX_CHIPS = 5
+DETAIL_MAX_CHARS = 28
+
+THEMES = {
+    (10, 31): ("halloween", "Halloween"),
+    (12, 6): ("mikolajki", "Mikołajki"),
+    (12, 24): ("christmas", "Wigilia"),
+    (12, 25): ("christmas", "Boże Narodzenie"),
+    (12, 26): ("christmas", "Drugi dzień świąt"),
+    (12, 31): ("new_year_eve", "Sylwester"),
+    (1, 1): ("new_year", "Nowy Rok"),
+    (3, 21): ("spring", "Pierwszy dzień wiosny"),
+}
+
+
+def whole(value):
+    """Rounded half up, as the page rounds: Python's round(6.5) is 6, JavaScript's is 7."""
+    return int(math.floor(value + 0.5))
+
+
+def local(ts):
+    return datetime.fromtimestamp(ts, TIMEZONE)
+
+
+def at_hour(day, hour):
+    return datetime(day.year, day.month, day.day, hour, tzinfo=TIMEZONE).timestamp()
+
+
+# --- air -----------------------------------------------------------------------------------
+
+def _band(value, upper_bounds):
+    amount = whole(max(0.0, value))
+    for band, bound in enumerate(upper_bounds, start=1):
+        if amount <= bound:
+            return band
+    return EXTREME_BAND
+
+
+def air_band(pm25, pm10, indoor=False):
+    """1 (good) .. 6 (extremely poor), or None when neither is known.
+
+    The European index outdoors; indoors the tighter scale above.
+    """
+    pm25_bounds, pm10_bounds = (INDOOR_PM25_UPPER_UG, INDOOR_PM10_UPPER_UG) if indoor \
+        else (EAQI_PM25_UPPER_UG, EAQI_PM10_UPPER_UG)
+    bands = []
+    if isinstance(pm25, (int, float)):
+        bands.append(_band(pm25, pm25_bounds))
+    if isinstance(pm10, (int, float)):
+        bands.append(_band(pm10, pm10_bounds))
+    return max(bands) if bands else None
+
+
+def air(pm25, pm10, source=None, indoor=False):
+    band = air_band(pm25, pm10, indoor)
+    if band is None:
+        return None
+    # The number on the disc: PM2.5 in ug/m3, the pollutant that matters here.
+    shown = pm25 if isinstance(pm25, (int, float)) else pm10
+    return {"band": band, "value": whole(max(0.0, shown)), "pm25": _rounded(pm25),
+            "pm10": _rounded(pm10), "source": source}
+
+
+def humidity_state(percent):
+    if percent is None:
+        return None
+    if percent < HUMIDITY_DRY_PERCENT:
+        return "dry"
+    if percent > HUMIDITY_HUMID_PERCENT:
+        return "humid"
+    return "ok"
+
+
+# --- calendar ------------------------------------------------------------------------------
+
+def easter_sunday(year):
+    """Gregorian Easter (the anonymous algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def public_holidays(year):
+    holidays = {date(year, month, day): name for (month, day), name in FIXED_HOLIDAYS.items()}
+    easter = easter_sunday(year)
+    for offset, name in EASTER_HOLIDAYS.items():
+        holidays[easter + timedelta(days=offset)] = name
+    return holidays
+
+
+def holiday_name(day):
+    return public_holidays(day.year).get(day)
+
+
+def last_sunday(year, month):
+    following = date(year + month // 12, month % 12 + 1, 1)
+    last = following - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - SUNDAY) % DAYS_PER_WEEK)
+
+
+def sunday_before(day):
+    back = (day.weekday() - SUNDAY) % DAYS_PER_WEEK or DAYS_PER_WEEK
+    return day - timedelta(days=back)
+
+
+def trading_sundays(year):
+    holidays = public_holidays(year)
+    week = timedelta(days=DAYS_PER_WEEK)
+
+    def open_one(sunday):
+        while sunday in holidays:
+            sunday -= week
+        return sunday
+
+    sundays = {open_one(last_sunday(year, month)) for month in LAST_SUNDAY_TRADING_MONTHS}
+    sundays.add(open_one(easter_sunday(year) + timedelta(days=PALM_SUNDAY_OFFSET)))
+    sunday = sunday_before(date(year, 12, 24))
+    for _ in range(CHRISTMAS_TRADING_SUNDAYS):
+        sundays.add(sunday)
+        sunday -= week
+    return sundays
+
+
+def is_trading_sunday(day):
+    return day.weekday() == SUNDAY and day in trading_sundays(day.year)
+
+
+def theme_of(day):
+    """(key, label) of the day's festive theme, or (None, None)."""
+    easter = easter_sunday(day.year)
+    by_easter = {easter: ("easter", "Wielkanoc"),
+                 easter + timedelta(days=1): ("smigus", "Śmigus-dyngus"),
+                 easter + timedelta(days=FAT_THURSDAY_OFFSET): ("fat_thursday",
+                                                                "Tłusty czwartek")}
+    if day in by_easter:
+        return by_easter[day]
+    return THEMES.get((day.month, day.day), (None, None))
+
+
+def date_label(day):
+    return "%s, %d %s" % (WEEKDAYS[day.weekday()], day.day, MONTHS_GENITIVE[day.month - 1])
+
+
+def relative_day(day, today):
+    if day == today:
+        return "dziś"
+    if day == today + timedelta(days=1):
+        return "jutro"
+    return WEEKDAYS_SHORT[day.weekday()]
+
+
+# --- school --------------------------------------------------------------------------------
+
+def _short(text):
+    text = " ".join((text or "").split())
+    return text if len(text) <= DETAIL_MAX_CHARS else text[:DETAIL_MAX_CHARS - 1] + "…"
+
+
+def _test_kind(entry):
+    label = (entry.get("categoryLabel") or "").lower()
+    if entry.get("category") == "TEST" or any(word in label for word in TEST_WORDS):
+        return "kartkówka" if "kartk" in label else "sprawdzian"
+    return None
+
+
+def school_entries(items):
+    """(tests, days_off) from the diary's SCHEDULE items, keyed by date."""
+    tests, days_off = {}, {}
+    for item in items or []:
+        data = item.get("data") if isinstance(item, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("date"), str):
+            continue
+        try:
+            day = date.fromisoformat(data["date"])
+        except ValueError:
+            continue
+        if item.get("type") == "LESSON_EVENT":
+            kind = _test_kind(data)
+            if kind:
+                subject = data.get("subject") or (data.get("description") or "").split(",")[0]
+                tests.setdefault(day, []).append(
+                    {"kind": kind, "subject": SUBJECT_SHORT.get(subject, subject.lower())})
+        elif item.get("type") == "SCHOOL_NOTICE":
+            text = data.get("text") or ""
+            if any(word in text.lower() for word in DAY_OFF_WORDS):
+                days_off[day] = text.split(" - ")[0].split(":")[0].strip()
+    return tests, days_off
+
+
+def is_school_day(day, days_off):
+    return day.weekday() < SATURDAY and holiday_name(day) is None and day not in days_off
+
+
+def school_chips(now, items):
+    """Tests on the next school day, and weekdays off before it.
+
+    "Next" skips whatever is not a school day -- a weekend, a holiday, a day off -- so on
+    Friday it is Monday's tests that show, and a run of days off reads as one stretch.
+    Today's tests and today's day off show all day, ahead of the next school day's.
+    """
+    tests, days_off = school_entries(items)
+    today = now.date()
+    chips = []
+    if is_school_day(today, days_off) and today in tests:
+        chips += _test_chips(tests[today], "dziś")
+    off_run = [today] if today in days_off and today.weekday() < SATURDAY else []
+    day = today + timedelta(days=1)
+    next_school_day = None
+    for _ in range(SCHOOL_LOOKAHEAD_DAYS):
+        if is_school_day(day, days_off):
+            next_school_day = day
+            break
+        if day in days_off and day.weekday() < SATURDAY:
+            off_run.append(day)
+        day += timedelta(days=1)
+    if off_run and off_run[0] <= today + timedelta(days=1):
+        chips.append(_day_off_chip(off_run[0], off_run[-1], days_off, today))
+    if next_school_day in tests:
+        chips += _test_chips(tests[next_school_day], relative_day(next_school_day, today))
+    return chips
+
+
+def _day_off_chip(first, last, days_off, today):
+    when = relative_day(first, today)
+    if last != first:
+        when += "–" + WEEKDAYS_SHORT[last.weekday()]
+    return {"icon": "school-off", "tone": "good", "title": "%s wolne" % when.capitalize(),
+            "detail": _short(days_off.get(first)), "priority": 1}
+
+
+def _test_chips(entries, when):
+    return [{"icon": "test", "tone": "warn", "title": "%s %s" % (when.capitalize(), entry["kind"]),
+             "detail": _short(entry["subject"]), "priority": 2}
+            for entry in entries[:MAX_TEST_CHIPS]]
+
+
+# --- shops, holidays, clocks ---------------------------------------------------------------
+
+def calendar_chips(now):
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+    chips = []
+    for day, when in ((today, "Dziś"), (tomorrow, "Jutro")):
+        name = holiday_name(day)
+        if name:
+            chip = {"icon": "holiday", "tone": "info", "title": "%s święto" % when,
+                    "detail": _short(name), "priority": 3}
+            if day.weekday() != SUNDAY:
+                chip["note"] = "sklepy zamknięte"
+            chips.append(chip)
+        if is_trading_sunday(day):
+            chips.append({"icon": "shop", "tone": "good",
+                          "title": "%s niedziela handlowa" % when, "detail": "sklepy otwarte",
+                          "priority": 3})
+        if day == easter_sunday(day.year) + timedelta(days=HOLY_SATURDAY_OFFSET):
+            chips.append({"icon": "shop", "tone": "warn", "title": "%s Wielka Sobota" % when,
+                          "detail": SHOPS_CLOSE_EARLY, "priority": 3})
+    chips += clock_change_chips(now)
+    return chips
+
+
+def clock_change_chips(now):
+    today = now.date()
+    for month, sleep in ((DST_START_MONTH, "−1 h snu"), (DST_END_MONTH, "+1 h snu")):
+        sunday = last_sunday(today.year, month)
+        days_left = (sunday - today).days
+        if 0 < days_left <= CLOCK_CHANGE_NOTICE_DAYS:
+            when = "w nocy" if days_left == 1 else "w niedzielę"
+            return [{"icon": "clock", "tone": "info", "title": "Zmiana czasu %s" % when,
+                     "detail": sleep, "priority": 4}]
+        if days_left == 0 and now.hour < NOON:
+            shift = "do przodu" if month == DST_START_MONTH else "wstecz"
+            return [{"icon": "clock", "tone": "info", "title": "Dziś zmiana czasu",
+                     "detail": "zegary o 1 h %s" % shift, "priority": 4}]
+    return []
+
+
+# --- weather -------------------------------------------------------------------------------
+
+def hours_between(hourly, start_ts, end_ts):
+    return [hour for hour in hourly or [] if start_ts <= hour.get("ts", 0) < end_ts]
+
+
+def current_hour(hourly, now_ts):
+    for hour in hourly or []:
+        if hour.get("ts", 0) <= now_ts < hour.get("ts", 0) + SECONDS_PER_HOUR:
+            return hour
+    return None
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) else None
+
+
+def _is_wet(hour):
+    return ((_number(hour.get("precipitation")) or 0) >= WET_MM
+            and (_number(hour.get("precipitation_probability")) or 0) >= WET_PROBABILITY)
+
+
+def precipitation_text(hours, now_ts):
+    """"deszcz od 14", "pada do 17", "śnieg od 6" -- or None when it stays dry."""
+    wet = [hour for hour in hours if _is_wet(hour)]
+    if not wet:
+        return None
+    snow = any(hour.get("weather_code") in SNOW_CODES for hour in wet)
+    first = wet[0]
+    if first["ts"] <= now_ts:
+        end = first["ts"]
+        for hour in hours:
+            if hour["ts"] >= first["ts"] and _is_wet(hour):
+                end = hour["ts"]
+            elif hour["ts"] > end:
+                break
+        return "%s do %d" % ("sypie" if snow else "pada",
+                             local(end + SECONDS_PER_HOUR).hour)
+    return "%s od %d" % ("śnieg" if snow else "deszcz", local(first["ts"]).hour)
+
+
+def _daily_for(daily, day):
+    for row in daily or []:
+        if isinstance(row.get("ts"), (int, float)) and local(row["ts"]).date() == day:
+            return row
+    return None
+
+
+def _code_of(hours):
+    codes = [hour.get("weather_code") for hour in hours
+             if isinstance(hour.get("weather_code"), int)]
+    return max(codes) if codes else None
+
+
+def weather_periods(forecast, now_ts):
+    """Two periods: today and tomorrow, or -- from the evening -- tonight and tomorrow."""
+    if not forecast or not forecast.get("hourly"):
+        return []
+    hourly, daily = forecast["hourly"], forecast.get("daily")
+    now = local(now_ts)
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+    periods = []
+    if now.hour < EVENING_HOUR:
+        row = _daily_for(daily, today)
+        rest = hours_between(hourly, now_ts - SECONDS_PER_HOUR,
+                             at_hour(today, DAYTIME_LAST_HOUR))
+        if row:
+            period = {"label": "Dziś", "night": False, "code": row.get("weather_code"),
+                      "max": _number(row.get("temperature_2m_max")),
+                      "min": _number(row.get("temperature_2m_min")),
+                      "precipitation": precipitation_text(rest, now_ts)}
+            if today.month in SHORT_DAY_MONTHS and _number(row.get("sunset")):
+                period["sunset"] = local(row["sunset"]).strftime("%H:%M")
+            periods.append(period)
+    else:
+        night = hours_between(hourly, now_ts - SECONDS_PER_HOUR, at_hour(tomorrow, MORNING_HOUR))
+        temps = [hour["temperature_2m"] for hour in night
+                 if _number(hour.get("temperature_2m")) is not None]
+        if temps:
+            periods.append({"label": "Noc", "night": True, "code": _code_of(night),
+                            "max": None, "min": min(temps),
+                            "precipitation": precipitation_text(night, now_ts)})
+    row = _daily_for(daily, tomorrow)
+    if row:
+        day_hours = hours_between(hourly, at_hour(tomorrow, DAYTIME_FIRST_HOUR),
+                                  at_hour(tomorrow, DAYTIME_LAST_HOUR))
+        periods.append({"label": "Jutro", "night": False, "code": row.get("weather_code"),
+                        "max": _number(row.get("temperature_2m_max")),
+                        "min": _number(row.get("temperature_2m_min")),
+                        "precipitation": precipitation_text(day_hours, now_ts)})
+    return periods
+
+
+def weather_chips(forecast, now_ts):
+    if not forecast or not forecast.get("hourly"):
+        return []
+    hourly, daily = forecast["hourly"], forecast.get("daily")
+    now = local(now_ts)
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+    ahead = hours_between(hourly, now_ts - SECONDS_PER_HOUR, at_hour(tomorrow, DAYTIME_LAST_HOUR))
+    chips = []
+    storms = [hour for hour in ahead if hour.get("weather_code") in STORM_CODES]
+    if storms:
+        when = local(storms[0]["ts"])
+        chips.append({"icon": "storm", "tone": "alert", "title": "Burza",
+                      "detail": "%s ok. %d" % (relative_day(when.date(), today), when.hour),
+                      "priority": 0})
+    gusts = [hour for hour in ahead
+             if (_number(hour.get("wind_gusts_10m")) or 0) >= STRONG_GUST_KMH]
+    if gusts:
+        strongest = max(gusts, key=lambda hour: hour["wind_gusts_10m"])
+        chips.append({"icon": "wind", "tone": "alert", "title": "Silny wiatr",
+                      "detail": "%s, porywy %d km/h" % (
+                          relative_day(local(strongest["ts"]).date(), today),
+                          whole(strongest["wind_gusts_10m"])), "priority": 0})
+    for day in (today, tomorrow):
+        row = _daily_for(daily, day)
+        if row and (_number(row.get("temperature_2m_max")) or 0) >= HEAT_C:
+            chips.append({"icon": "heat", "tone": "alert", "title": "Upał",
+                          "detail": "%s %d°" % (relative_day(day, today),
+                                                whole(row["temperature_2m_max"])),
+                          "priority": 0})
+            break
+    today_row = _daily_for(daily, today)
+    if (now.hour >= FROST_FROM_HOUR or now.hour < FROST_UNTIL_HOUR) and today_row \
+            and (_number(today_row.get("temperature_2m_max")) or 0) >= FROST_NEWS_DAY_MAX_C:
+        morning = today if now.hour < FROST_UNTIL_HOUR else tomorrow
+        night = hours_between(hourly, now_ts, at_hour(morning, FROST_UNTIL_HOUR))
+        temps = [hour["temperature_2m"] for hour in night
+                 if _number(hour.get("temperature_2m")) is not None]
+        if temps and min(temps) <= FROST_C:
+            chips.append({"icon": "frost", "tone": "alert", "title": "Przymrozek",
+                          "detail": "w nocy %d°" % whole(min(temps)), "priority": 1})
+    return chips
+
+
+def pollen_chips(air_quality, now_ts):
+    if not air_quality or not air_quality.get("hourly"):
+        return []
+    today = local(now_ts).date()
+    hours = hours_between(air_quality["hourly"], at_hour(today, DAYTIME_FIRST_HOUR),
+                          at_hour(today, DAYTIME_LAST_HOUR))
+    high = []
+    for key, (name, threshold) in POLLEN_HIGH.items():
+        peak = max([_number(hour.get(key)) or 0 for hour in hours] or [0])
+        if peak >= threshold:
+            high.append((peak / threshold, name))
+    if not high:
+        return []
+    names = [name for _, name in sorted(high, reverse=True)]
+    return [{"icon": "pollen", "tone": "warn", "title": "Pylenie wysokie",
+             "detail": _short(", ".join(names)), "priority": 4}]
+
+
+# --- the window ----------------------------------------------------------------------------
+
+def _advice(level, state, title, detail, night=False):
+    return {"level": level, "state": state, "title": title, "detail": detail, "night": night}
+
+
+def window_advice(now_ts, inside, outside_temperature, outside_band, band_forecast, hourly):
+    """Whether this is a good moment to open the living-room window.
+
+    Smog decides first: air that is bad now, or will be within the horizon, keeps it shut
+    whatever the temperatures say. The horizon is a few hours by day; in the evening it
+    runs to the morning, because a window left open overnight is open for all of it -- which
+    is also why a cold night outweighs a stuffy room then. Only after that does comfort
+    count: cooling a warm room, drying a humid one, or a short burst in the cold.
+    Phrased as suggestions, never orders. None when the outdoor air is unknown.
+    """
+    if outside_band is None:
+        return None
+    now = local(now_ts)
+    evening = now.hour >= EVENING_ADVICE_FROM_HOUR or now.hour < DAYTIME_FIRST_HOUR
+    if evening:
+        morning = now.date() + timedelta(days=0 if now.hour < DAYTIME_FIRST_HOUR else 1)
+        horizon_end = at_hour(morning, MORNING_HOUR)
+    else:
+        horizon_end = now_ts + DAY_SMOG_HORIZON_HOURS * SECONDS_PER_HOUR
+    inside_temperature = inside.get("temperature")
+    if outside_band >= SMOG_BAND:
+        return _advice("bad" if outside_band >= BAD_SMOG_BAND else "warn", "closed",
+                       "Lepiej zamknięte", "smog", evening)
+    coming = [(ts, value) for ts, value in band_forecast or []
+              if now_ts < ts < horizon_end and value >= SMOG_BAND]
+    if coming:
+        return _advice("warn", "closed", "Lepiej zamknięte",
+                       "smog od %d" % local(coming[0][0]).hour, evening)
+    hour = current_hour(hourly, now_ts)
+    if hour and hour.get("weather_code") in STORM_CODES:
+        return _advice("warn", "closed", "Lepiej zamknięte", "burza", evening)
+    if hour and (_number(hour.get("precipitation")) or 0) >= RAIN_NOW_MM:
+        return _advice("warn", "closed", "Lepiej zamknięte", "pada", evening)
+    if outside_temperature is None or inside_temperature is None:
+        return _advice("good", "open", "Powietrze czyste", "", evening)
+    if evening:
+        night = hours_between(hourly, now_ts, horizon_end)
+        lows = [hour["temperature_2m"] for hour in night
+                if _number(hour.get("temperature_2m")) is not None]
+        low = min(lows + [outside_temperature])
+        if low < COLD_NIGHT_C and inside_temperature <= ROOM_TOO_WARM_C:
+            return _advice("warn", "closed", "Na noc lepiej zamknięte",
+                           "rano %d° na dworze" % whole(low), True)
+        if inside_temperature > outside_temperature + TEMPERATURE_MARGIN_C:
+            return _advice("good", "tilt", "Na noc można uchylić", "noc chłodzi", True)
+        return _advice("ok", "closed", "Na noc lepiej zamknięte", "ciepła noc", True)
+    warmer_outside = outside_temperature > inside_temperature + TEMPERATURE_MARGIN_C
+    cooler_outside = outside_temperature < inside_temperature - TEMPERATURE_MARGIN_C
+    if warmer_outside and inside_temperature >= ROOM_WARM_C:
+        return _advice("warn", "closed", "Lepiej zamknięte", "na dworze cieplej")
+    if inside_temperature >= ROOM_TOO_WARM_C and cooler_outside:
+        return _advice("good", "open", "Dobry moment na wietrzenie", "ochłodzi salon")
+    if inside_temperature < ROOM_COOL_C and cooler_outside:
+        return _advice("ok", "closed", "Lepiej zamknięte", "w salonie chłodno")
+    stale_inside = (inside.get("band") or 0) > outside_band
+    humid_inside = (inside.get("humidity") or 0) > HUMIDITY_HUMID_PERCENT and cooler_outside
+    if outside_temperature < COLD_OUTSIDE_C:
+        reason = "osuszy" if humid_inside else "odświeży" if stale_inside else "czyste powietrze"
+        return _advice("good" if humid_inside or stale_inside else "ok", "tilt",
+                       "Krótkie wietrzenie", reason)
+    return _advice("good", "open", "Dobry moment na wietrzenie",
+                   "osuszy" if humid_inside else "czyste powietrze")
+
+
+# --- the whole board -----------------------------------------------------------------------
+
+def outdoor_air(airly_latest, airly_forecast, air_quality, now_ts, max_age_seconds):
+    """(current air, [(ts, band)] forecast): Airly first, Open-Meteo where Airly is silent."""
+    current = None
+    if airly_latest and now_ts - airly_latest.get("ts", 0) <= max_age_seconds:
+        pm = airly_latest.get("apm") or {}
+        current = air(pm.get("pm25"), pm.get("pm10"), "airly")
+    model_hours = (air_quality or {}).get("hourly") or []
+    if current is None:
+        hour = current_hour(model_hours, now_ts)
+        if hour:
+            current = air(_number(hour.get("pm2_5")), _number(hour.get("pm10")), "cams")
+    forecast = [(hour["ts"], air_band(hour.get("pm25"), hour.get("pm10")))
+                for hour in airly_forecast or []]
+    covered = max([ts for ts, _ in forecast] or [0])
+    forecast += [(hour["ts"], air_band(_number(hour.get("pm2_5")), _number(hour.get("pm10"))))
+                 for hour in model_hours if hour.get("ts", 0) > covered]
+    return current, [(ts, value) for ts, value in forecast if value is not None]
+
+
+def _rounded(value, decimals=1):
+    return round(value, decimals) if isinstance(value, (int, float)) else None
+
+
+def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, schedule,
+          airly_max_age_seconds):
+    """The board document. `sensors` holds the living room's and the outdoor probe's means."""
+    now = local(now_ts)
+    today = now.date()
+    outside_air, band_forecast = outdoor_air(airly_latest, airly_forecast, air_quality,
+                                             now_ts, airly_max_age_seconds)
+    hourly = (forecast or {}).get("hourly") or []
+    outside_temperature = sensors.get("outside_temperature")
+    if outside_temperature is None:
+        hour = current_hour(hourly, now_ts)
+        outside_temperature = _number(hour.get("temperature_2m")) if hour else None
+    living_air = air(sensors.get("living_pm25"), sensors.get("living_pm10"), "sensor",
+                     indoor=True)
+    living = {"temperature": _rounded(sensors.get("living_temperature")),
+              "humidity": _rounded(sensors.get("living_humidity"), 0),
+              "humidity_state": humidity_state(sensors.get("living_humidity")),
+              "air": living_air}
+    # On the outdoor scale, so the window rule compares like with like.
+    inside = {"temperature": living["temperature"], "humidity": living["humidity"],
+              "band": air_band(sensors.get("living_pm25"), sensors.get("living_pm10"))}
+    chips = (weather_chips(forecast, now_ts) + school_chips(now, schedule)
+             + calendar_chips(now) + pollen_chips(air_quality, now_ts))
+    chips.sort(key=lambda chip: chip["priority"])
+    theme, theme_label = theme_of(today)
+    today_row = _daily_for((forecast or {}).get("daily"), today)
+    hour = current_hour(hourly, now_ts)
+    return {
+        "generated_at": now_ts,
+        "today": {"date": today.isoformat(), "label": date_label(today),
+                  "special": theme_label or holiday_name(today)},
+        "theme": theme,
+        "snowing": bool(hour and hour.get("weather_code") in SNOW_CODES),
+        "sun": {"sunrise": today_row.get("sunrise") if today_row else None,
+                "sunset": today_row.get("sunset") if today_row else None},
+        "outside": {"temperature": _rounded(outside_temperature), "air": outside_air},
+        "living": living,
+        "window": window_advice(now_ts, inside, outside_temperature,
+                                outside_air["band"] if outside_air else None,
+                                band_forecast, hourly),
+        "weather": weather_periods(forecast, now_ts),
+        "chips": chips[:MAX_CHIPS],
+    }

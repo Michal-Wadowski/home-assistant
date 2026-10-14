@@ -253,6 +253,9 @@
 <h2>Air cleaner</h2>
 <div id="cleanerControls">
 <div class="cleaner">
+  <div class="segmented" id="cleanerAuto">
+    <button data-auto="true" title="speed from the living room's PM2.5">Auto</button>
+  </div>
   <div class="segmented" id="cleanerFan">
     <button data-fan="off">Off</button><button data-fan="low">Low</button><button
       data-fan="med">Medium</button><button data-fan="high">High</button>
@@ -1748,7 +1751,15 @@ function renderCleaner(status) {
     note.className = "cleaner-note alert";
     return;
   }
+  const auto = status.auto || {};
+  el("cleanerAuto").querySelector("button").classList.toggle("on", Boolean(auto.enabled));
+  el("cleanerAuto").querySelector("button").disabled = !usable;
   const parts = [];
+  if (auto.enabled && typeof auto.pm25 === "number") {
+    parts.push(`auto: PM2.5 ${Math.round(auto.pm25)} \u00b5g/m\u00b3`);
+  } else if (!auto.enabled && auto.reason) {
+    parts.push(`auto off: ${auto.reason}`);
+  }
   if (!status.online) parts.push(`offline \u00b7 last heard ${Math.round(status.age_seconds)} s ago`);
   if (state.st === "on") parts.push(`running ${CLEANER_LABELS[state.drv]}`);
   else if (state.st === "wait") parts.push(`starting ${CLEANER_LABELS[state.fan]}\u2026`);
@@ -1796,6 +1807,11 @@ async function sendCleaner(command) {
 el("cleanerFan").addEventListener("click", (event) => {
   const fan = event.target.dataset && event.target.dataset.fan;
   if (fan) sendCleaner({ fan });
+});
+// Auto toggles; a speed button turns it off on the server.
+el("cleanerAuto").addEventListener("click", () => {
+  const button = el("cleanerAuto").querySelector("button");
+  sendCleaner({ auto: !button.classList.contains("on") });
 });
 el("cleanerMute").addEventListener("click", (event) => {
   const mute = event.target.dataset && event.target.dataset.mute;

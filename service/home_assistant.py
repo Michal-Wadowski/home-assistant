@@ -29,7 +29,10 @@ like the nginx route:
     GET  /tablet                                        charger status   -> 200 JSON
     GET  /airly                                         outdoor PM, poll state -> 200
     GET  /forecast                                      Open-Meteo forecast -> 200 JSON
-    POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool}  -> 202 JSON
+    GET  /board                                         the couch tablet's board -> 200 JSON
+    GET  /panel/                                        the couch tablet's page  -> 200 HTML
+    POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool} and/or {"auto": bool}
+                  a fan speed given by hand turns auto off               -> 202 JSON
     GET  /cleaner                                       air cleaner state -> 200 JSON
     POST /fan {"power": 0-22, "swing": 0-120, "offset": -60-60}  fan settings -> 200 JSON
     GET  /fan                                           fan settings + report -> 200 JSON
@@ -47,8 +50,10 @@ no history beats refusing to serve.
 
 Configuration: HA_UPSTREAM, HA_WEB_DIR, HA_DATA_DIR, HA_PORT, HA_PATH_PREFIX,
 HA_SENSOR_MAC, HA_HISTORY_SECONDS, HA_MAX_READINGS, HA_POLL_WAIT_SECONDS,
-HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NODE.
-(The fan keeps its state in HA_DATA_DIR/fan.json.)
+HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NODE,
+HA_DZIENNIK_URL.
+(The fan keeps its state in HA_DATA_DIR/fan.json, the cleaner its auto switch in
+cleaner.json.)
 """
 
 import bisect
@@ -63,6 +68,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import auto_cleaner
+import board
 
 DEFAULT_UPSTREAM = "http://espnow-service:8080"
 DEFAULT_WEB_DIR = "/web"
@@ -216,10 +224,38 @@ FORECAST_TIMEOUT_SECONDS = 20
 FORECAST_PAST_DAYS = 1
 FORECAST_DAYS = 2
 FORECAST_HOURLY = ("temperature_2m", "apparent_temperature", "precipitation_probability",
-                   "precipitation", "weather_code", "wind_speed_10m", "cloud_cover")
+                   "precipitation", "weather_code", "wind_speed_10m", "wind_gusts_10m",
+                   "cloud_cover")
 FORECAST_DAILY = ("temperature_2m_max", "temperature_2m_min", "precipitation_sum",
                   "precipitation_probability_max", "weather_code", "sunrise", "sunset")
 FORECAST_FILENAME = "forecast.json"
+# Open-Meteo's air-quality model (CAMS): pollen, and PM where Airly's own 24 h forecast ends
+# or Airly is down. Hourly is as often as the model changes.
+AIR_QUALITY_API = "https://air-quality-api.open-meteo.com/v1/air-quality"
+AIR_QUALITY_POLL_SECONDS = 60 * 60
+AIR_QUALITY_DAYS = 2
+AIR_QUALITY_HOURLY = ("pm10", "pm2_5", "alder_pollen", "birch_pollen", "grass_pollen",
+                      "mugwort_pollen", "ragweed_pollen")
+AIR_QUALITY_FILENAME = "air_quality.json"
+# An Airly reading older than this no longer stands for the air now; the model does instead.
+AIRLY_CURRENT_MAX_AGE_SECONDS = 2 * 60 * 60
+
+# --- couch board ---------------------------------------------------------------------------
+# The school diary (dziennik-service), reached over the compose network.
+DEFAULT_DZIENNIK_URL = "http://dziennik-service:8080"
+DZIENNIK_SCHEDULE_PATH = "/api/data/SCHEDULE"
+DZIENNIK_POLL_SECONDS = 15 * 60
+DZIENNIK_RETRY_SECONDS = 2 * 60
+DZIENNIK_TIMEOUT_SECONDS = 20
+# Which sensors the board reads. The living room's AHT10 and PMS sit on the dust node; the
+# outdoor DS18B20 on the sensor node.
+OUTSIDE_SENSOR_ID = "1A539D"
+LIVING_SENSOR_ID = "AHT10"
+LIVING_DUST_NODE = "84:f3:eb:da:f4:8e"
+# The last minute of readings, as the main page averages them.
+BOARD_AVERAGE_SAMPLES = 5
+# Older than this a sensor reads as unknown rather than as the temperature now.
+BOARD_SENSOR_MAX_AGE_SECONDS = 15 * 60
 CHARGER_TICK_SECONDS = 30
 # How long after a send the node's frames may still show the old pin state before that
 # counts as a disagreement: relay (~2 s) plus a node cycle (10 s), with margin.
@@ -241,6 +277,10 @@ CLEANER_COMMAND_TTL_SECONDS = 10
 CLEANER_TICK_SECONDS = 1
 # The node sends a heartbeat every 10 s; three missed is offline.
 CLEANER_STALE_SECONDS = 35
+# Auto mode sets the speed from the living room's PM2.5 (auto_cleaner.py), checked this often.
+CLEANER_AUTO_SECONDS = 30
+CLEANER_STATE_FILENAME = "cleaner.json"
+CLEANER_AUTO_DEFAULT = True
 MILLISECONDS = 1000
 
 # --- oscillating fan -----------------------------------------------------------------------
@@ -892,6 +932,22 @@ class ReadingStore:
                     return reading["ts"], reading["chg"]
         return None
 
+    def recent_mean(self, field, name, source=None, samples=BOARD_AVERAGE_SAMPLES,
+                    max_age_seconds=BOARD_SENSOR_MAX_AGE_SECONDS):
+        """Mean of the newest `samples` values of reading[field][name], or None if stale."""
+        horizon = time.time() - max_age_seconds
+        values = []
+        with self.lock:
+            for reading in reversed(self.readings):
+                if reading["ts"] < horizon or len(values) >= samples:
+                    break
+                if source is not None and reading.get("src") != source:
+                    continue
+                value = (reading.get(field) or {}).get(name)
+                if isinstance(value, (int, float)):
+                    values.append(value)
+        return sum(values) / len(values) if values else None
+
     def latest_dust(self, source=None):
         """The newest dust reading, calibrated, or None if there is none yet."""
         with self.lock:
@@ -1374,12 +1430,24 @@ class CleanerController(threading.Thread):
     One command is outstanding at a time. A newer one replaces it, because each is absolute
     and only the latest is what was asked for. Fan and mute are merged into it so changing
     one while the other is still in flight does not drop the first.
+
+    In auto mode the speed follows the living room's PM2.5. Whoever sets a speed by other
+    means takes over and turns auto off: a speed from the page, or the cleaner's own panel --
+    the node yields to the panel, and auto would only have its commands refused.
     """
 
-    def __init__(self, upstream, node):
+    def __init__(self, upstream, node, store, data_dir):
         super().__init__(daemon=True)
         self.upstream = upstream.rstrip("/")
         self.node = node
+        self.store = store
+        self.path = os.path.join(data_dir, CLEANER_STATE_FILENAME)
+        self.auto = CLEANER_AUTO_DEFAULT
+        self.auto_reason = None
+        self.auto_pm25 = None
+        self.auto_target = None
+        self.auto_checked_at = 0.0
+        self._load()
         self.lock = threading.Lock()
         self.frame = None
         self.frame_at = None
@@ -1389,6 +1457,39 @@ class CleanerController(threading.Thread):
         self.last_error = None
         self.last_outcome = None
         self.next_id = 0
+
+    def _load(self):
+        try:
+            with open(self.path) as handle:
+                document = json.load(handle)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            log("cleaner state unreadable, auto %s: %s" % (self.auto, error))
+            return
+        if isinstance(document.get("auto"), bool):
+            self.auto = document["auto"]
+            self.auto_reason = document.get("auto_reason")
+
+    def _save(self):
+        temporary = self.path + ".tmp"
+        try:
+            with open(temporary, "w") as handle:
+                json.dump({"auto": self.auto, "auto_reason": self.auto_reason}, handle)
+            os.replace(temporary, self.path)
+        except OSError as error:
+            log("cleaner state not saved: %s" % error)
+
+    def set_auto(self, enabled, reason):
+        with self.lock:
+            if self.auto == enabled:
+                return
+            self.auto = enabled
+            self.auto_reason = reason
+            self.auto_target = None
+            self.auto_checked_at = 0.0      # an enabled auto acts on the next tick
+            self._save()
+        log("cleaner auto %s: %s" % ("on" if enabled else "off", reason))
 
     def observe(self, packet):
         if not isinstance(packet, dict) or packet.get("src") != self.node:
@@ -1408,6 +1509,12 @@ class CleanerController(threading.Thread):
                 self.pending = None
 
     def command(self, fan=None, mute=None):
+        """Queues an absolute command from the page and sends it at once."""
+        if fan is not None:
+            self.set_auto(False, "speed set by hand")
+        return self._queue(fan, mute)
+
+    def _queue(self, fan=None, mute=None):
         """Queues an absolute command and sends it at once. Returns the command."""
         with self.lock:
             merged = dict(self.pending or {})
@@ -1458,11 +1565,38 @@ class CleanerController(threading.Thread):
         with self.lock:
             self.last_error = error
 
+    def living_pm25(self):
+        value = self.store.recent_mean("pm", "pm25", LIVING_DUST_NODE)
+        return calibrate_pm("pm25", value) if value is not None else None
+
+    def _auto_tick(self):
+        now = time.time()
+        with self.lock:
+            if not self.auto or now - self.auto_checked_at < CLEANER_AUTO_SECONDS:
+                return
+            self.auto_checked_at = now
+            frame = self.frame if self.frame_at is not None \
+                and now - self.frame_at <= CLEANER_STALE_SECONDS else None
+            busy = self.pending is not None
+        if frame is None or busy:
+            return
+        if frame.get("st") == "panel" or frame.get("rej"):
+            return self.set_auto(False, "the cleaner's own panel took over")
+        pm25 = self.living_pm25()
+        target = auto_cleaner.next_level(pm25, frame.get("fan")) if pm25 is not None else None
+        with self.lock:
+            self.auto_pm25, self.auto_target = pm25, target
+        if target is None or target == frame.get("fan"):
+            return
+        log("cleaner auto: PM2.5 %.1f ug/m3, %s -> %s" % (pm25, frame.get("fan"), target))
+        self._queue(fan=target)
+
     def run(self):
         while True:
             time.sleep(CLEANER_TICK_SECONDS)
             try:
                 self._tick()
+                self._auto_tick()
             except Exception as error:      # the loop must outlive any single failure
                 log("cleaner tick failed: %s" % error)
 
@@ -1481,6 +1615,16 @@ class CleanerController(threading.Thread):
                 "last_outcome": self.last_outcome,
                 "last_error": self.last_error,
                 "levels": list(CLEANER_FAN_LEVELS),
+                "auto": {
+                    "enabled": self.auto,
+                    # Why it was last switched, e.g. the panel took over.
+                    "reason": self.auto_reason,
+                    "pm25": round(self.auto_pm25, DECIMALS_DUST)
+                            if self.auto_pm25 is not None else None,
+                    "target": self.auto_target,
+                    "edges_ug": list(auto_cleaner.LEVEL_EDGES_UG),
+                    "hysteresis_ug": auto_cleaner.HYSTERESIS_UG,
+                },
             }
 
 
@@ -1663,6 +1807,10 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
     cleaner = None
     links = None
     fan = None
+    airly = None
+    forecast = None
+    air_quality = None
+    dziennik = None
     web_dir = DEFAULT_WEB_DIR
     path_prefix = DEFAULT_PATH_PREFIX
     started_at = time.time()
@@ -1686,6 +1834,10 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self.airly.status())
         if route == "/forecast":
             return self._send_json(200, self.forecast.status())
+        if route == "/board":
+            return self._send_json(200, self._board_document())
+        if route == "/panel":
+            return self._redirect(self.path_prefix + "/panel/")
         if route == "/cleaner":
             return self._send_json(200, self.cleaner.status())
         if route == "/fan":
@@ -1732,14 +1884,20 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": "expected a JSON object"})
         fan = body.get("fan")
         mute = body.get("mute")
+        auto = body.get("auto")
+        if auto is not None and not isinstance(auto, bool):
+            return self._send_json(400, {"error": "auto must be true or false"})
         if fan is not None and fan not in CLEANER_FAN_LEVELS:
             return self._send_json(400, {"error": "fan must be one of %s"
                                                   % ", ".join(CLEANER_FAN_LEVELS)})
         if mute is not None and not isinstance(mute, bool):
             return self._send_json(400, {"error": "mute must be true or false"})
-        if fan is None and mute is None:
-            return self._send_json(400, {"error": "nothing to do: give fan and/or mute"})
-        self.cleaner.command(fan, mute)
+        if fan is None and mute is None and auto is None:
+            return self._send_json(400, {"error": "nothing to do: give fan, mute or auto"})
+        if fan is not None or mute is not None:
+            self.cleaner.command(fan, mute)
+        if auto is not None:
+            self.cleaner.set_auto(auto, "switched %s on the page" % ("on" if auto else "off"))
         # Accepted, not done: the node confirms in its next frame, a few seconds away.
         self._send_json(202, self.cleaner.status())
 
@@ -1820,6 +1978,28 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
         extension = os.path.splitext(candidate)[1].lower()
         self._send_bytes(200, STATIC_CONTENT_TYPES.get(extension, DEFAULT_CONTENT_TYPE),
                          body)
+
+    def _board_document(self):
+        store = self.store
+        sensors = {
+            "outside_temperature": store.recent_mean("t", OUTSIDE_SENSOR_ID),
+            "living_temperature": store.recent_mean("t", LIVING_SENSOR_ID),
+            "living_humidity": store.recent_mean("h", LIVING_SENSOR_ID),
+        }
+        for channel in ("pm25", "pm10"):
+            value = store.recent_mean("pm", channel, LIVING_DUST_NODE)
+            sensors["living_" + channel] = calibrate_pm(channel, value) \
+                if value is not None else None
+        airly = self.airly.status()
+        return board.build(time.time(), sensors, airly["latest"], airly["forecast"],
+                           self.air_quality.status(), self.forecast.status(),
+                           self.dziennik.schedule(), AIRLY_CURRENT_MAX_AGE_SECONDS)
+
+    def _redirect(self, location):
+        self.send_response(301)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _health_document(self):
         document = {
@@ -1903,6 +2083,20 @@ def airly_reading(period):
     return reading
 
 
+def airly_forecast(periods):
+    """Airly's hourly PM forecast as [{"ts", "pm25", "pm10"}], stamped at each hour's start."""
+    hours = []
+    for period in periods or []:
+        if not isinstance(period, dict):
+            continue
+        timestamp = airly_timestamp(period.get("fromDateTime"))
+        values = {entry.get("name"): entry.get("value") for entry in period.get("values") or []
+                  if isinstance(entry, dict)}
+        if timestamp is not None and isinstance(values.get("PM25"), (int, float)):
+            hours.append({"ts": timestamp, "pm25": values["PM25"], "pm10": values.get("PM10")})
+    return hours
+
+
 class AirlyPoller(threading.Thread):
     """Outdoor PM from Airly, every AIRLY_POLL_SECONDS.
 
@@ -1929,6 +2123,7 @@ class AirlyPoller(threading.Thread):
         self.error = None if self.url else "no Airly location configured"
         self.polled_at = None
         self.quota_left = None
+        self.forecast = []
 
     def _key(self):
         try:
@@ -1958,7 +2153,9 @@ class AirlyPoller(threading.Thread):
                 self.store.add_in_order(reading)
                 newest = reading["ts"]
                 added += 1
+        forecast = airly_forecast(document.get("forecast"))
         with self.lock:
+            self.forecast = forecast
             self.polled_at = time.time()
             self.error = None if added or newest else "Airly returned no PM readings"
             self.quota_left = int(quota) if quota and quota.isdigit() else None
@@ -1990,7 +2187,7 @@ class AirlyPoller(threading.Thread):
                     break
         with self.lock:
             return {"latest": latest, "error": self.error, "polled_at": self.polled_at,
-                    "quota_left": self.quota_left}
+                    "quota_left": self.quota_left, "forecast": list(self.forecast)}
 
 
 def columns_to_rows(block, names):
@@ -2016,16 +2213,26 @@ class ForecastPoller(threading.Thread):
     last forecast at once instead of nothing until the first fetch returns.
     """
 
+    NAME = "forecast"
+    API = FORECAST_API
+    HOURLY = FORECAST_HOURLY
+    DAILY = FORECAST_DAILY
+    FILENAME = FORECAST_FILENAME
+    POLL_SECONDS = FORECAST_POLL_SECONDS
+    EXTRA_PARAMS = {"past_days": FORECAST_PAST_DAYS, "forecast_days": FORECAST_DAYS}
+
     def __init__(self, data_dir, latitude, longitude):
         super().__init__(daemon=True)
-        self.path = os.path.join(data_dir, FORECAST_FILENAME)
+        self.path = os.path.join(data_dir, self.FILENAME)
         self.url = None
         if latitude and longitude:
-            self.url = "%s?%s" % (FORECAST_API, urllib.parse.urlencode({
-                "latitude": latitude, "longitude": longitude,
-                "hourly": ",".join(FORECAST_HOURLY), "daily": ",".join(FORECAST_DAILY),
-                "past_days": FORECAST_PAST_DAYS, "forecast_days": FORECAST_DAYS,
-                "timezone": "auto", "timeformat": "unixtime"}))
+            params = {"latitude": latitude, "longitude": longitude,
+                      "hourly": ",".join(self.HOURLY), "timezone": "auto",
+                      "timeformat": "unixtime"}
+            if self.DAILY:
+                params["daily"] = ",".join(self.DAILY)
+            params.update(self.EXTRA_PARAMS)
+            self.url = "%s?%s" % (self.API, urllib.parse.urlencode(params))
         self.lock = threading.Lock()
         self.forecast = self._load()
         self.error = None if self.url else "no location configured"
@@ -2044,19 +2251,19 @@ class ForecastPoller(threading.Thread):
                 json.dump(forecast, handle)
             os.replace(temporary, self.path)
         except OSError as error:
-            log("forecast: cannot save %s: %s" % (self.path, error))
+            log("%s: cannot save %s: %s" % (self.NAME, self.path, error))
 
     def poll(self):
         request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(request, timeout=FORECAST_TIMEOUT_SECONDS) as response:
             document = json.loads(response.read().decode("utf-8"))
-        hourly = columns_to_rows(document.get("hourly"), FORECAST_HOURLY)
+        hourly = columns_to_rows(document.get("hourly"), self.HOURLY)
         if not hourly:
-            raise ValueError("Open-Meteo returned no hourly forecast")
+            raise ValueError("Open-Meteo returned no hourly %s" % self.NAME)
         forecast = {"fetched_at": time.time(),
                     "utc_offset_seconds": document.get("utc_offset_seconds"),
                     "hourly": hourly,
-                    "daily": columns_to_rows(document.get("daily"), FORECAST_DAILY)}
+                    "daily": columns_to_rows(document.get("daily"), self.DAILY)}
         with self.lock:
             self.forecast = forecast
             self.error = None
@@ -2065,17 +2272,17 @@ class ForecastPoller(threading.Thread):
 
     def run(self):
         if not self.url:
-            log("forecast: disabled, no coordinates")
+            log("%s: disabled, no coordinates" % self.NAME)
             return
         while True:
             try:
                 hours = self.poll()
-                log("forecast: %d hours" % hours)
-                delay = FORECAST_POLL_SECONDS
+                log("%s: %d hours" % (self.NAME, hours))
+                delay = self.POLL_SECONDS
             except (OSError, ValueError) as error:
                 with self.lock:
                     self.error = str(error)
-                log("forecast: %s" % error)
+                log("%s: %s" % (self.NAME, error))
                 delay = FORECAST_RETRY_SECONDS
             time.sleep(delay)
 
@@ -2084,6 +2291,58 @@ class ForecastPoller(threading.Thread):
             document = dict(self.forecast or {})
             document["error"] = self.error
             return document
+
+
+class AirQualityPoller(ForecastPoller):
+    """Open-Meteo's air-quality model: pollen, and PM beyond Airly's forecast."""
+
+    NAME = "air quality"
+    API = AIR_QUALITY_API
+    HOURLY = AIR_QUALITY_HOURLY
+    DAILY = ()
+    FILENAME = AIR_QUALITY_FILENAME
+    POLL_SECONDS = AIR_QUALITY_POLL_SECONDS
+    EXTRA_PARAMS = {"forecast_days": AIR_QUALITY_DAYS}
+
+
+class DziennikPoller(threading.Thread):
+    """The school diary's schedule: tests and days off, for the board.
+
+    The last good answer is kept through any failure: a diary that is down for an hour
+    should not make tomorrow's test disappear from the tablet.
+    """
+
+    def __init__(self, base_url):
+        super().__init__(daemon=True)
+        self.url = base_url.rstrip("/") + DZIENNIK_SCHEDULE_PATH if base_url else None
+        self.lock = threading.Lock()
+        self.items = []
+        self.error = None
+
+    def run(self):
+        if not self.url:
+            log("dziennik: disabled, no URL")
+            return
+        while True:
+            try:
+                request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
+                with urllib.request.urlopen(request, timeout=DZIENNIK_TIMEOUT_SECONDS) as response:
+                    items = json.loads(response.read().decode("utf-8"))
+                if not isinstance(items, list):
+                    raise ValueError("expected a list of schedule items")
+                with self.lock:
+                    self.items, self.error = items, None
+                delay = DZIENNIK_POLL_SECONDS
+            except (OSError, ValueError) as error:
+                with self.lock:
+                    self.error = str(error)
+                log("dziennik: %s" % error)
+                delay = DZIENNIK_RETRY_SECONDS
+            time.sleep(delay)
+
+    def schedule(self):
+        with self.lock:
+            return list(self.items)
 
 
 def main():
@@ -2104,7 +2363,8 @@ def main():
                           env_int("HA_POLL_WAIT_SECONDS", DEFAULT_POLL_WAIT_SECONDS),
                           env_text("HA_SENSOR_MAC", ""))
     cleaner = CleanerController(env_text("HA_UPSTREAM", DEFAULT_UPSTREAM),
-                                env_text("HA_CLEANER_NODE", DEFAULT_CLEANER_NODE))
+                                env_text("HA_CLEANER_NODE", DEFAULT_CLEANER_NODE),
+                                store, data_dir)
     links = LinkTracker(SECONDS_PER_HOUR)
 
     def observe(packet):
@@ -2125,6 +2385,10 @@ def main():
     airly.start()
     forecast = ForecastPoller(data_dir, latitude, longitude)
     forecast.start()
+    air_quality = AirQualityPoller(data_dir, latitude, longitude)
+    air_quality.start()
+    dziennik = DziennikPoller(env_text("HA_DZIENNIK_URL", DEFAULT_DZIENNIK_URL))
+    dziennik.start()
 
     HomeAssistantHandler.store = store
     HomeAssistantHandler.collector = collector
@@ -2132,6 +2396,8 @@ def main():
     HomeAssistantHandler.cleaner = cleaner
     HomeAssistantHandler.airly = airly
     HomeAssistantHandler.forecast = forecast
+    HomeAssistantHandler.air_quality = air_quality
+    HomeAssistantHandler.dziennik = dziennik
     HomeAssistantHandler.links = links
     HomeAssistantHandler.fan = FanController(data_dir)
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)
