@@ -51,12 +51,13 @@ no history beats refusing to serve.
 Configuration: HA_UPSTREAM, HA_WEB_DIR, HA_DATA_DIR, HA_PORT, HA_PATH_PREFIX,
 HA_SENSOR_MAC, HA_HISTORY_SECONDS, HA_MAX_READINGS, HA_POLL_WAIT_SECONDS,
 HA_MAX_FILE_BYTES, HA_PERSIST, HA_BOOTSTRAP_FILE, HA_CHARGER_NODE, HA_CLEANER_NODE,
-HA_DZIENNIK_URL.
+HA_DZIENNIK_URL, HA_CALENDAR_URL_FILE, HA_CALENDAR_BLACKLIST_FILE.
 (The fan keeps its state in HA_DATA_DIR/fan.json, the cleaner its auto switch in
 cleaner.json.)
 """
 
 import bisect
+import hashlib
 import json
 import math
 import os
@@ -66,8 +67,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import icalendar
+import recurring_ical_events
+from unidecode import unidecode
 
 import auto_cleaner
 import board
@@ -247,6 +252,16 @@ DZIENNIK_SCHEDULE_PATH = "/api/data/SCHEDULE"
 DZIENNIK_POLL_SECONDS = 15 * 60
 DZIENNIK_RETRY_SECONDS = 2 * 60
 DZIENNIK_TIMEOUT_SECONDS = 20
+# The personal Google Calendar, through its secret iCal address, kept in a Docker secret
+# because the address alone grants read access to the whole calendar.
+DEFAULT_CALENDAR_URL_FILE = "/run/secrets/google_calendar_ics"
+DEFAULT_CALENDAR_BLACKLIST_FILE = "/run/secrets/calendar_blacklist"
+CALENDAR_FILE_HASH_CHARS = 12
+CALENDAR_POLL_SECONDS = 15 * 60
+CALENDAR_RETRY_SECONDS = 2 * 60
+CALENDAR_TIMEOUT_SECONDS = 30
+# Events are expanded from yesterday (one still running) to this many days ahead.
+CALENDAR_DAYS_AHEAD = 3
 # Which sensors the board reads. The living room's AHT10 and PMS sit on the dust node; the
 # outdoor DS18B20 on the sensor node.
 OUTSIDE_SENSOR_ID = "1A539D"
@@ -1811,6 +1826,7 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
     forecast = None
     air_quality = None
     dziennik = None
+    calendar = None
     web_dir = DEFAULT_WEB_DIR
     path_prefix = DEFAULT_PATH_PREFIX
     started_at = time.time()
@@ -1993,7 +2009,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
         airly = self.airly.status()
         return board.build(time.time(), sensors, airly["latest"], airly["forecast"],
                            self.air_quality.status(), self.forecast.status(),
-                           self.dziennik.schedule(), AIRLY_CURRENT_MAX_AGE_SECONDS)
+                           self.dziennik.schedule(), AIRLY_CURRENT_MAX_AGE_SECONDS,
+                           self.calendar.events())
 
     def _redirect(self, location):
         self.send_response(301)
@@ -2345,6 +2362,158 @@ class DziennikPoller(threading.Thread):
             return list(self.items)
 
 
+def calendar_events(ics_bytes, now_ts):
+    """Events around today from an iCal document, repeats expanded, cancelled ones left out.
+
+    Each is {"start", "end", "all_day", "summary"}, end exclusive. An all-day event runs
+    from the local midnight of its first day to that of the day after its last.
+    """
+    today = board.local(now_ts).date()
+    window = (today - timedelta(days=1), today + timedelta(days=CALENDAR_DAYS_AHEAD))
+    calendar = icalendar.Calendar.from_ical(ics_bytes)
+    events = []
+    for component in recurring_ical_events.of(calendar).between(*window):
+        if str(component.get("STATUS", "")).upper() == "CANCELLED":
+            continue
+        start = component.decoded("DTSTART")
+        end = component.decoded("DTEND") if "DTEND" in component else None
+        all_day = not isinstance(start, datetime)
+        if all_day:
+            end = end or start + timedelta(days=1)
+            start_ts, end_ts = board.at_hour(start, 0), board.at_hour(end, 0)
+        else:
+            start = start if start.tzinfo else start.replace(tzinfo=board.TIMEZONE)
+            end = end if isinstance(end, datetime) else start
+            end = end if end.tzinfo else end.replace(tzinfo=board.TIMEZONE)
+            start_ts, end_ts = start.timestamp(), max(end.timestamp(), start.timestamp())
+        events.append({"start": start_ts, "end": end_ts, "all_day": all_day,
+                       "summary": str(component.get("SUMMARY", "")).strip()})
+    return events
+
+
+def fold_text(text):
+    """Lower case, Polish letters to plain ones, and nothing but letters and digits.
+
+    So "Imieniny  Babci!" and "imieniny-babci" fold to the same "imieninybabci", and a
+    blacklist phrase matches however an event's title is spaced or punctuated.
+    """
+    return "".join(char for char in unidecode(text or "").lower() if char.isalnum())
+
+
+class CalendarPoller(threading.Thread):
+    """Personal calendars for the board, fetched as iCal from their secret addresses.
+
+    The address file holds one address per line. Each calendar's last good document is
+    kept on disk and through any failure, so a restart or an unreachable Google does not
+    empty the tablet's plans. The expanded events are cached per day: parsing a calendar
+    with years of history is slow on this box. Events whose title contains a phrase from
+    the blacklist file, one per line, are left out; both files are re-read as they change.
+    """
+
+    def __init__(self, url_file, blacklist_file, data_dir):
+        super().__init__(daemon=True)
+        self.url_file = url_file
+        self.blacklist_file = blacklist_file
+        self.data_dir = data_dir
+        self.lock = threading.Lock()
+        self.documents = {}
+        self.errors = {}
+        self.cache_key = None
+        self.cached = []
+        for url in self._urls():
+            try:
+                with open(self._path(url), "rb") as handle:
+                    self.documents[url] = handle.read()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _lines(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return [line.strip() for line in handle
+                        if line.strip() and not line.lstrip().startswith("#")]
+        except OSError:
+            return []
+
+    def _urls(self):
+        return self._lines(self.url_file)
+
+    def _blacklist(self):
+        return [phrase for phrase in map(fold_text, self._lines(self.blacklist_file)) if phrase]
+
+    def _path(self, url):
+        # Named by a hash of the address: the address itself must not reach the disk name.
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:CALENDAR_FILE_HASH_CHARS]
+        return os.path.join(self.data_dir, "calendar-%s.ics" % digest)
+
+    def _fetch(self, url):
+        with urllib.request.urlopen(url, timeout=CALENDAR_TIMEOUT_SECONDS) as response:
+            document = response.read()
+        with self.lock:
+            if self.documents.get(url) == document:
+                return                  # unchanged: keep the object, and so the cache
+        calendar_events(document, time.time())        # refuses a document that does not parse
+        with self.lock:
+            self.documents[url] = document
+            self.cache_key = None
+        temporary = self._path(url) + ".tmp"
+        try:
+            with open(temporary, "wb") as handle:
+                handle.write(document)
+            os.replace(temporary, self._path(url))
+        except OSError as error:
+            log("calendar not saved: %s" % error)
+
+    def run(self):
+        while True:
+            urls = self._urls()
+            failed = False
+            for number, url in enumerate(urls, start=1):
+                try:
+                    self._fetch(url)
+                    error = None
+                except Exception as failure:  # never log the address: it is the credential
+                    error = type(failure).__name__ + (
+                        ": HTTP %d" % failure.code
+                        if isinstance(failure, urllib.error.HTTPError) else "")
+                    failed = True
+                with self.lock:
+                    previous = self.errors.get(number)
+                    self.errors[number] = error
+                if error and error != previous:
+                    log("calendar %d of %d: %s" % (number, len(urls), error))
+                elif previous and not error:
+                    log("calendar %d of %d: fetched again" % (number, len(urls)))
+            with self.lock:
+                for url in list(self.documents):
+                    if url not in urls:         # an address removed from the file
+                        del self.documents[url]
+                        self.cache_key = None
+            time.sleep(CALENDAR_RETRY_SECONDS if failed or not urls else CALENDAR_POLL_SECONDS)
+
+    def _expanded(self, now):
+        with self.lock:
+            documents = list(self.documents.values())
+            key = (tuple(id(document) for document in documents), board.local(now).date())
+            if key == self.cache_key:
+                return self.cached
+        expanded = []
+        for document in documents:
+            try:
+                expanded += calendar_events(document, now)
+            except Exception as error:
+                log("calendar unreadable: %s" % type(error).__name__)
+        with self.lock:
+            self.cache_key, self.cached = key, expanded
+        return expanded
+
+    def events(self):
+        blacklist = self._blacklist()
+        return [event for event in self._expanded(time.time())
+                if not any(phrase in fold_text(event["summary"]) for phrase in blacklist)]
+
+
 def main():
     port = env_int("HA_PORT", DEFAULT_PORT)
     data_dir = env_text("HA_DATA_DIR", DEFAULT_DATA_DIR)
@@ -2389,6 +2558,11 @@ def main():
     air_quality.start()
     dziennik = DziennikPoller(env_text("HA_DZIENNIK_URL", DEFAULT_DZIENNIK_URL))
     dziennik.start()
+    calendar = CalendarPoller(env_text("HA_CALENDAR_URL_FILE", DEFAULT_CALENDAR_URL_FILE),
+                              env_text("HA_CALENDAR_BLACKLIST_FILE",
+                                       DEFAULT_CALENDAR_BLACKLIST_FILE),
+                              data_dir)
+    calendar.start()
 
     HomeAssistantHandler.store = store
     HomeAssistantHandler.collector = collector
@@ -2398,6 +2572,7 @@ def main():
     HomeAssistantHandler.forecast = forecast
     HomeAssistantHandler.air_quality = air_quality
     HomeAssistantHandler.dziennik = dziennik
+    HomeAssistantHandler.calendar = calendar
     HomeAssistantHandler.links = links
     HomeAssistantHandler.fan = FanController(data_dir)
     HomeAssistantHandler.web_dir = os.path.realpath(web_dir)

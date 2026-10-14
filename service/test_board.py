@@ -118,6 +118,44 @@ class SchoolTest(unittest.TestCase):
         self.assertEqual((chips[0]["title"], chips[0]["detail"]), ("Dziś wolne", "Święto Edukacji"))
 
 
+def event(start, end, summary, all_day=False):
+    return {"start": start.timestamp(), "end": end.timestamp(), "summary": summary,
+            "all_day": all_day}
+
+
+class PersonalCalendarTest(unittest.TestCase):
+
+    def titles(self, now, events):
+        return [(chip["title"], chip["detail"]) for chip in board.personal_chips(now, events)]
+
+    def test_today_then_tomorrow(self):
+        events = [event(moment(2026, 10, 15, 9), moment(2026, 10, 15, 10), "Dentysta"),
+                  event(moment(2026, 10, 14, 17, 30), moment(2026, 10, 14, 18), "Basen")]
+        self.assertEqual(self.titles(moment(2026, 10, 14, 15), events),
+                         [("Dziś 17:30", "Basen"), ("Jutro 9:00", "Dentysta")])
+
+    def test_finished_and_later_events_left_out(self):
+        events = [event(moment(2026, 10, 14, 8), moment(2026, 10, 14, 9), "Rano"),
+                  event(moment(2026, 10, 16, 9), moment(2026, 10, 16, 10), "Pojutrze")]
+        self.assertEqual(self.titles(moment(2026, 10, 14, 15), events), [])
+
+    def test_under_way_says_until_when(self):
+        events = [event(moment(2026, 10, 14, 14), moment(2026, 10, 14, 16, 15), "Zebranie")]
+        self.assertEqual(self.titles(moment(2026, 10, 14, 15), events),
+                         [("Dziś do 16:15", "Zebranie")])
+
+    def test_all_day(self):
+        events = [event(moment(2026, 10, 15, 0), moment(2026, 10, 16, 0), "Urodziny Ani", True)]
+        self.assertEqual(self.titles(moment(2026, 10, 14, 15), events),
+                         [("Jutro", "Urodziny Ani")])
+
+    def test_none_left_out(self):
+        events = [event(moment(2026, 10, 14, hour), moment(2026, 10, 14, hour + 1), str(hour))
+                  for hour in range(16, 22)]
+        events.append(event(moment(2026, 10, 15, 0), moment(2026, 10, 16, 0), "Imieniny", True))
+        self.assertEqual(len(board.personal_chips(moment(2026, 10, 14, 15), events)), 7)
+
+
 class AirTest(unittest.TestCase):
 
     def test_european_index_bands(self):

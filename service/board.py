@@ -112,8 +112,6 @@ DAY_OFF_WORDS = ("wolny", "wolne")
 SCHOOL_LOOKAHEAD_DAYS = 14
 SUBJECT_SHORT = {"Język polski": "polski", "Język angielski": "angielski",
                  "Język niemiecki": "niemiecki", "Wychowanie fizyczne": "WF"}
-MAX_TEST_CHIPS = 2
-MAX_CHIPS = 5
 DETAIL_MAX_CHARS = 28
 
 THEMES = {
@@ -354,7 +352,43 @@ def _day_off_chip(first, last, days_off, today):
 def _test_chips(entries, when):
     return [{"icon": "test", "tone": "warn", "title": "%s %s" % (when.capitalize(), entry["kind"]),
              "detail": _short(entry["subject"]), "priority": 2}
-            for entry in entries[:MAX_TEST_CHIPS]]
+            for entry in entries]
+
+
+# --- personal calendar ---------------------------------------------------------------------
+
+def clock_time(ts):
+    moment = local(ts)
+    return "%d:%02d" % (moment.hour, moment.minute)
+
+
+def personal_chips(now, events):
+    """Today's events that are not over yet, then tomorrow's, earliest first.
+
+    `events` hold start/end timestamps, end exclusive, an all_day flag and a summary. An
+    event already under way says until when it runs; one spanning several days shows once,
+    on the first of today and tomorrow it covers. None is left out: the page makes room.
+    """
+    now_ts = now.timestamp()
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+    day_starts = {day: at_hour(day, 0) for day in (today, tomorrow)}
+    after_tomorrow = at_hour(tomorrow + timedelta(days=1), 0)
+    chips = []
+    for event in sorted(events or [], key=lambda event: (event["start"], event["end"])):
+        if event["end"] <= now_ts or event["start"] >= after_tomorrow:
+            continue
+        day = today if event["start"] < day_starts[tomorrow] else tomorrow
+        when = relative_day(day, today).capitalize()
+        if event.get("all_day"):
+            title = when
+        elif event["start"] <= now_ts:
+            title = "%s do %s" % (when, clock_time(event["end"]))
+        else:
+            title = "%s %s" % (when, clock_time(event["start"]))
+        chips.append({"icon": "calendar", "tone": "info", "title": title,
+                      "detail": _short(event.get("summary")), "priority": 2})
+    return chips
 
 
 # --- shops, holidays, clocks ---------------------------------------------------------------
@@ -650,7 +684,7 @@ def _rounded(value, decimals=1):
 
 
 def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, schedule,
-          airly_max_age_seconds):
+          airly_max_age_seconds, calendar_events=None):
     """The board document. `sensors` holds the living room's and the outdoor probe's means."""
     now = local(now_ts)
     today = now.date()
@@ -671,7 +705,8 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
     inside = {"temperature": living["temperature"], "humidity": living["humidity"],
               "band": air_band(sensors.get("living_pm25"), sensors.get("living_pm10"))}
     chips = (weather_chips(forecast, now_ts) + school_chips(now, schedule)
-             + calendar_chips(now) + pollen_chips(air_quality, now_ts))
+             + personal_chips(now, calendar_events) + calendar_chips(now)
+             + pollen_chips(air_quality, now_ts))
     chips.sort(key=lambda chip: chip["priority"])
     theme, theme_label = theme_of(today)
     today_row = _daily_for((forecast or {}).get("daily"), today)
@@ -690,5 +725,5 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
                                 outside_air["band"] if outside_air else None,
                                 band_forecast, hourly),
         "weather": weather_periods(forecast, now_ts),
-        "chips": chips[:MAX_CHIPS],
+        "chips": chips,
     }
