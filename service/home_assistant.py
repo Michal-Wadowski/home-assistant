@@ -249,6 +249,8 @@ AIRLY_CURRENT_MAX_AGE_SECONDS = 2 * 60 * 60
 # The school diary (dziennik-service), reached over the compose network.
 DEFAULT_DZIENNIK_URL = "http://dziennik-service:8080"
 DZIENNIK_SCHEDULE_PATH = "/api/data/SCHEDULE"
+# The timetable tells the hours of lesson numbers, so a test in lesson 2 starts at 8:55.
+DZIENNIK_TIMETABLE_PATH = "/api/data/TIMETABLE"
 DZIENNIK_POLL_SECONDS = 15 * 60
 DZIENNIK_RETRY_SECONDS = 2 * 60
 DZIENNIK_TIMEOUT_SECONDS = 20
@@ -260,8 +262,8 @@ CALENDAR_FILE_HASH_CHARS = 12
 CALENDAR_POLL_SECONDS = 15 * 60
 CALENDAR_RETRY_SECONDS = 2 * 60
 CALENDAR_TIMEOUT_SECONDS = 30
-# Events are expanded from yesterday (one still running) to this many days ahead.
-CALENDAR_DAYS_AHEAD = 3
+# Events are expanded from yesterday (one still running) through the board's week ahead.
+CALENDAR_DAYS_AHEAD = board.WEEK_AHEAD_DAYS + 1
 # Which sensors the board reads. The living room's AHT10 and PMS sit on the dust node; the
 # outdoor DS18B20 on the sensor node.
 OUTSIDE_SENSOR_ID = "1A539D"
@@ -2323,7 +2325,7 @@ class AirQualityPoller(ForecastPoller):
 
 
 class DziennikPoller(threading.Thread):
-    """The school diary's schedule: tests and days off, for the board.
+    """The school diary's schedule -- tests and days off -- and its timetable, for the board.
 
     The last good answer is kept through any failure: a diary that is down for an hour
     should not make tomorrow's test disappear from the tablet.
@@ -2331,22 +2333,27 @@ class DziennikPoller(threading.Thread):
 
     def __init__(self, base_url):
         super().__init__(daemon=True)
-        self.url = base_url.rstrip("/") + DZIENNIK_SCHEDULE_PATH if base_url else None
+        self.urls = [base_url.rstrip("/") + path for path in
+                     (DZIENNIK_SCHEDULE_PATH, DZIENNIK_TIMETABLE_PATH)] if base_url else []
         self.lock = threading.Lock()
         self.items = []
         self.error = None
 
     def run(self):
-        if not self.url:
+        if not self.urls:
             log("dziennik: disabled, no URL")
             return
         while True:
             try:
-                request = urllib.request.Request(self.url, headers={"Accept": "application/json"})
-                with urllib.request.urlopen(request, timeout=DZIENNIK_TIMEOUT_SECONDS) as response:
-                    items = json.loads(response.read().decode("utf-8"))
-                if not isinstance(items, list):
-                    raise ValueError("expected a list of schedule items")
+                items = []
+                for url in self.urls:
+                    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+                    with urllib.request.urlopen(request,
+                                                timeout=DZIENNIK_TIMEOUT_SECONDS) as response:
+                        fetched = json.loads(response.read().decode("utf-8"))
+                    if not isinstance(fetched, list):
+                        raise ValueError("expected a list of items from %s" % url)
+                    items += fetched
                 with self.lock:
                     self.items, self.error = items, None
                 delay = DZIENNIK_POLL_SECONDS

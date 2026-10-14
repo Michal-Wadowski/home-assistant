@@ -134,17 +134,27 @@
   footer { --per-row: 4; display: flex; gap: 0.8rem; flex-wrap: wrap; }
   footer:empty { display: none; }
   footer.dense { gap: 0.6rem; font-size: 0.86rem; }
-  .chip { display: flex; align-items: center; gap: 0.75rem; background: var(--surface); border-radius: 1.2rem;
-          padding: 0.65em 1.1em 0.65em 0.7em; min-width: 0;
+  .chip { display: flex; align-items: center; gap: 0.6em; background: var(--surface); border-radius: 1.2rem;
+          padding: 0.65em 0.7em 0.65em 0.6em; min-width: 0;
           flex: 0 1 calc((100% - (var(--per-row) - 1) * 0.8rem) / var(--per-row));
           box-shadow: inset 0 0 0 1px var(--tone-edge); }
   footer.dense .chip { flex-basis: calc((100% - (var(--per-row) - 1) * 0.6rem) / var(--per-row));
                        border-radius: 1em; }
-  .chip .badge { flex: none; width: 2.7em; height: 2.7em; border-radius: 0.9em; display: grid; place-items: center;
+  /* A timed event drawing near: orange from an hour before, red and pulsing from fifteen
+     minutes before, steady red while it is on. */
+  .chip.soon { box-shadow: inset 0 0 0 2px var(--alert); }
+  .chip.imminent { box-shadow: inset 0 0 0 2px var(--bad); animation: chip-pulse 1.4s ease-in-out infinite; }
+  .chip.now { box-shadow: inset 0 0 0 3px var(--bad); }
+  @keyframes chip-pulse {
+    0%, 100% { box-shadow: inset 0 0 0 2px var(--bad), 0 0 0 0 rgba(248, 113, 113, 0); }
+    50% { box-shadow: inset 0 0 0 3px var(--bad), 0 0 0.9rem 0.15rem rgba(248, 113, 113, 0.6); }
+  }
+  .chip .badge { flex: none; width: 2.5em; height: 2.5em; border-radius: 0.9em; display: grid; place-items: center;
                  background: var(--tone-wash); color: var(--tone); }
   .chip .badge svg { width: 1.6em; height: 1.6em; }
   .chip .text { min-width: 0; }
-  .chip .title { font-size: 1.2em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* fitTitles() scales this size down when a title would not fit. */
+  .chip .title { font-size: 1.15em; letter-spacing: -0.01em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chip .detail { font-size: 0.98em; color: var(--soft); line-height: 1.2; white-space: nowrap; overflow: hidden;
                   text-overflow: ellipsis; }
 
@@ -445,11 +455,45 @@ function renderChips(chips) {
     >= (portrait ? DENSE_CHIPS_FROM_PORTRAIT : DENSE_CHIPS_FROM));
   footer.innerHTML = (chips || []).map((chip) => {
     const details = [chip.detail, chip.note].filter(Boolean).map(escapeText).join(" · ");
-    return `<div class="chip ${chip.tone}" style="${toneStyle(chip.tone)}">
+    const timing = chip.starts_at ? ` data-start="${chip.starts_at}" data-end="${chip.ends_at}"` : "";
+    return `<div class="chip ${chip.tone}" style="${toneStyle(chip.tone)}"${timing}>
             <div class="badge">${ICONS[chip.icon] || ""}</div>
             <div class="text"><div class="title">${escapeText(chip.title)}</div>
             ${details ? `<div class="detail">${details}</div>` : ""}</div></div>`;
   }).join("");
+  fitTitles(footer);
+  markApproaching();
+}
+
+// A title that does not fit its chip is set a step smaller until it does, down to a floor,
+// rather than cut: "Jutro sprawdzian" matters whole. Only past the floor is it cut.
+const TITLE_SIZE_EM = 1.15;     // .chip .title in the stylesheet
+const TITLE_FIT_STEP = 0.05;
+const TITLE_FIT_FLOOR = 0.8;
+
+function fitTitles(container) {
+  container.querySelectorAll(".chip .title").forEach((title) => {
+    title.style.fontSize = "";
+    for (let scale = 1; title.scrollWidth > title.clientWidth && scale > TITLE_FIT_FLOOR;) {
+      scale -= TITLE_FIT_STEP;
+      title.style.fontSize = `${(TITLE_SIZE_EM * scale).toFixed(3)}em`;
+    }
+  });
+}
+
+const SOON_SECONDS = 60 * 60;
+const IMMINENT_SECONDS = 15 * 60;
+const APPROACH_CHECK_MS = 5 * 1000;
+
+function markApproaching() {
+  const now = Date.now() / 1000;
+  document.querySelectorAll(".chip[data-start]").forEach((chip) => {
+    const left = Number(chip.dataset.start) - now;
+    const on = left <= 0 && now < Number(chip.dataset.end);
+    chip.classList.toggle("now", on);
+    chip.classList.toggle("imminent", left > 0 && left <= IMMINENT_SECONDS);
+    chip.classList.toggle("soon", left > IMMINENT_SECONDS && left <= SOON_SECONDS);
+  });
 }
 
 function renderHeader(today, theme) {
@@ -774,6 +818,10 @@ setInterval(refresh, REFRESH_MS);
 setInterval(applyDaypart, LIGHT_POLL_MS);
 setInterval(shiftPixels, SHIFT_EVERY_MS);
 setInterval(tickCountdown, 1000);
+setInterval(markApproaching, APPROACH_CHECK_MS);
+// Widths measured before the web font arrives are the fallback font's: measure again after.
+if (document.fonts) document.fonts.ready.then(() => fitTitles(document.getElementById("chips")));
+window.addEventListener("resize", () => fitTitles(document.getElementById("chips")));
 tickClock();
 setInterval(tickClock, 1000);
 scheduleNightlyReload();

@@ -105,17 +105,22 @@ class SchoolTest(unittest.TestCase):
                  lesson("2026-10-14", "Język polski", "OTHER_INFORMATION", "inne informacje")]
         self.assertEqual(board.school_chips(moment(2026, 10, 13, 19), items), [])
 
-    def test_quiz_today_shown_all_day(self):
+    def test_quiz_today_shown_until_the_evening(self):
         items = [lesson("2026-10-13", "Przyroda", "QUIZ", "Kartkówka")]
-        self.assertEqual(board.school_chips(moment(2026, 10, 13, 7), items)[0]["title"],
-                         "Dziś kartkówka")
         self.assertEqual(board.school_chips(moment(2026, 10, 13, 15), items)[0]["title"],
                          "Dziś kartkówka")
+        self.assertEqual(board.school_chips(moment(2026, 10, 13, 18), items), [])
 
-    def test_day_off_today_shown_all_day(self):
+    def test_day_off_today_shown_until_the_evening(self):
         items = [notice("2026-10-14", "Święto Edukacji - dzień wolny")]
         chips = board.school_chips(moment(2026, 10, 14, 15), items)
         self.assertEqual((chips[0]["title"], chips[0]["detail"]), ("Dziś wolne", "Święto Edukacji"))
+        self.assertEqual(board.school_chips(moment(2026, 10, 14, 18), items), [])
+
+    def test_evening_of_a_run_of_days_off_starts_at_tomorrow(self):
+        items = [notice("2026-10-14", "dzień wolny"), notice("2026-10-15", "dzień wolny")]
+        chips = board.school_chips(moment(2026, 10, 14, 19), items)
+        self.assertEqual(chips[0]["title"], "Jutro wolne")
 
 
 def event(start, end, summary, all_day=False):
@@ -154,6 +159,59 @@ class PersonalCalendarTest(unittest.TestCase):
                   for hour in range(16, 22)]
         events.append(event(moment(2026, 10, 15, 0), moment(2026, 10, 16, 0), "Imieniny", True))
         self.assertEqual(len(board.personal_chips(moment(2026, 10, 14, 15), events)), 7)
+
+
+class TimedChipTest(unittest.TestCase):
+
+    def test_test_gets_its_lesson_hours(self):
+        items = [dict(lesson("2026-10-15", "Matematyka"), data=dict(
+                     lesson("2026-10-15", "Matematyka")["data"], lessonNumber=2)),
+                 {"type": "TIMETABLE_LESSON",
+                  "data": {"lessonNumber": 2, "from": "08:55:00", "to": "09:40:00"}}]
+        chip = board.school_chips(moment(2026, 10, 14, 15), items)[0]
+        self.assertEqual((chip["starts_at"], chip["ends_at"]),
+                         (moment(2026, 10, 15, 8, 55).timestamp(),
+                          moment(2026, 10, 15, 9, 40).timestamp()))
+
+    def test_timed_event_carries_its_hours_all_day_does_not(self):
+        events = [event(moment(2026, 10, 14, 17), moment(2026, 10, 14, 18), "Basen"),
+                  event(moment(2026, 10, 15, 0), moment(2026, 10, 16, 0), "Imieniny", True)]
+        chips = board.personal_chips(moment(2026, 10, 14, 15), events)
+        self.assertEqual(chips[0]["starts_at"], moment(2026, 10, 14, 17).timestamp())
+        self.assertNotIn("starts_at", chips[1])
+
+
+class AllDayAndWeekAheadTest(unittest.TestCase):
+
+    def test_all_day_today_gone_after_six_pm(self):
+        events = [event(moment(2026, 10, 14, 0), moment(2026, 10, 15, 0), "Urodziny", True)]
+        self.assertEqual(len(board.personal_chips(moment(2026, 10, 14, 17, 59), events)), 1)
+        self.assertEqual(board.personal_chips(moment(2026, 10, 14, 18), events), [])
+
+    def test_all_day_running_into_tomorrow_moves_to_tomorrow(self):
+        events = [event(moment(2026, 10, 14, 0), moment(2026, 10, 16, 0), "Wyjazd", True)]
+        chips = board.personal_chips(moment(2026, 10, 14, 19), events)
+        self.assertEqual(chips[0]["title"], "Jutro")
+
+    def test_fills_up_to_four_from_the_week(self):
+        now = moment(2026, 10, 14, 19)
+        events = [event(moment(2026, 10, 15, 14, 45), moment(2026, 10, 15, 15, 30), "Karate"),
+                  event(moment(2026, 10, 16, 17), moment(2026, 10, 16, 18), "Angielski"),
+                  event(moment(2026, 10, 18, 0), moment(2026, 10, 19, 0), "Imieniny", True),
+                  event(moment(2026, 10, 21, 9), moment(2026, 10, 21, 10), "Za tydzień")]
+        items = [lesson("2026-10-20", "Matematyka")]
+        chips = board.week_ahead_chips(now, events, items, 1)
+        self.assertEqual([(chip["title"], chip["detail"]) for chip in chips],
+                         [("Pt. 17:00", "Angielski"), ("Niedz.", "Imieniny"),
+                          ("Wt. sprawdzian", "matematyka")])
+
+    def test_nothing_added_with_four_shown(self):
+        events = [event(moment(2026, 10, 16, 17), moment(2026, 10, 16, 18), "Angielski")]
+        self.assertEqual(board.week_ahead_chips(moment(2026, 10, 14, 19), events, [], 4), [])
+
+    def test_next_school_day_tests_not_repeated(self):
+        items = [lesson("2026-10-19", "Historia")]
+        self.assertEqual(board.week_ahead_chips(moment(2026, 10, 16, 19), [], items, 1), [])
 
 
 class AirTest(unittest.TestCase):

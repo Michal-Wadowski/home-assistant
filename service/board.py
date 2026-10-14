@@ -110,6 +110,17 @@ NOON = 12
 TEST_WORDS = ("sprawdzian", "kartkówk", "test", "klasówk")
 DAY_OFF_WORDS = ("wolny", "wolne")
 SCHOOL_LOOKAHEAD_DAYS = 14
+# Today's all-day events are news until the evening; after this hour they are left out.
+ALL_DAY_SHOWN_UNTIL_HOUR = 18
+# With fewer tests and events than this today and tomorrow, the board fills up with the
+# next ones from the days after, as far as this many days ahead: a week would repeat
+# today's weekday name.
+EVENTS_SHOWN_AT_LEAST = 4
+WEEK_AHEAD_DAYS = 6
+# After everything about today and tomorrow.
+WEEK_AHEAD_PRIORITY = 5
+# What counts as an event towards EVENTS_SHOWN_AT_LEAST: tests and calendar entries.
+EVENT_ICONS = ("test", "calendar")
 SUBJECT_SHORT = {"Język polski": "polski", "Język angielski": "angielski",
                  "Język niemiecki": "niemiecki", "Wychowanie fizyczne": "WF"}
 DETAIL_MAX_CHARS = 28
@@ -284,9 +295,29 @@ def _test_kind(entry):
     return None
 
 
+def lesson_hours(items):
+    """{lesson number: ("08:55", "09:40")} from the diary's TIMETABLE_LESSON items."""
+    hours = {}
+    for item in items or []:
+        data = item.get("data") if isinstance(item, dict) else None
+        if item.get("type") == "TIMETABLE_LESSON" and isinstance(data, dict) \
+                and isinstance(data.get("lessonNumber"), int) and data.get("from") and data.get("to"):
+            hours.setdefault(data["lessonNumber"], (data["from"], data["to"]))
+    return hours
+
+
+def _at_clock(day, clock_text):
+    hour, minute = (int(part) for part in clock_text.split(":")[:2])
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=TIMEZONE).timestamp()
+
+
 def school_entries(items):
-    """(tests, days_off) from the diary's SCHEDULE items, keyed by date."""
+    """(tests, days_off) from the diary's SCHEDULE items, keyed by date.
+
+    A test gets "start" and "end" timestamps when its lesson's hours are known.
+    """
     tests, days_off = {}, {}
+    hours = lesson_hours(items)
     for item in items or []:
         data = item.get("data") if isinstance(item, dict) else None
         if not isinstance(data, dict) or not isinstance(data.get("date"), str):
@@ -299,8 +330,11 @@ def school_entries(items):
             kind = _test_kind(data)
             if kind:
                 subject = data.get("subject") or (data.get("description") or "").split(",")[0]
-                tests.setdefault(day, []).append(
-                    {"kind": kind, "subject": SUBJECT_SHORT.get(subject, subject.lower())})
+                entry = {"kind": kind, "subject": SUBJECT_SHORT.get(subject, subject.lower())}
+                lesson = hours.get(data.get("lessonNumber"))
+                if lesson:
+                    entry.update(start=_at_clock(day, lesson[0]), end=_at_clock(day, lesson[1]))
+                tests.setdefault(day, []).append(entry)
         elif item.get("type") == "SCHOOL_NOTICE":
             text = data.get("text") or ""
             if any(word in text.lower() for word in DAY_OFF_WORDS):
@@ -317,28 +351,35 @@ def school_chips(now, items):
 
     "Next" skips whatever is not a school day -- a weekend, a holiday, a day off -- so on
     Friday it is Monday's tests that show, and a run of days off reads as one stretch.
-    Today's tests and today's day off show all day, ahead of the next school day's.
+    Today's tests and today's day off show until the evening, like all-day events, ahead of
+    the next school day's.
     """
     tests, days_off = school_entries(items)
     today = now.date()
+    evening = now.hour >= ALL_DAY_SHOWN_UNTIL_HOUR
     chips = []
-    if is_school_day(today, days_off) and today in tests:
+    if not evening and is_school_day(today, days_off) and today in tests:
         chips += _test_chips(tests[today], "dziś")
-    off_run = [today] if today in days_off and today.weekday() < SATURDAY else []
-    day = today + timedelta(days=1)
-    next_school_day = None
-    for _ in range(SCHOOL_LOOKAHEAD_DAYS):
-        if is_school_day(day, days_off):
-            next_school_day = day
-            break
-        if day in days_off and day.weekday() < SATURDAY:
-            off_run.append(day)
-        day += timedelta(days=1)
+    next_school_day = _next_school_day(today, days_off)
+    off_run = [day for day in (today + timedelta(days=offset) for offset in
+                               range(1 if evening else 0,
+                                     (next_school_day - today).days if next_school_day
+                                     else SCHOOL_LOOKAHEAD_DAYS))
+               if day in days_off and day.weekday() < SATURDAY]
     if off_run and off_run[0] <= today + timedelta(days=1):
         chips.append(_day_off_chip(off_run[0], off_run[-1], days_off, today))
     if next_school_day in tests:
         chips += _test_chips(tests[next_school_day], relative_day(next_school_day, today))
     return chips
+
+
+def _next_school_day(today, days_off):
+    """The first school day after today, or None within the lookahead."""
+    for offset in range(1, SCHOOL_LOOKAHEAD_DAYS + 1):
+        day = today + timedelta(days=offset)
+        if is_school_day(day, days_off):
+            return day
+    return None
 
 
 def _day_off_chip(first, last, days_off, today):
@@ -350,9 +391,17 @@ def _day_off_chip(first, last, days_off, today):
 
 
 def _test_chips(entries, when):
-    return [{"icon": "test", "tone": "warn", "title": "%s %s" % (when.capitalize(), entry["kind"]),
-             "detail": _short(entry["subject"]), "priority": 2}
+    return [_timed({"icon": "test", "tone": "warn",
+                    "title": "%s %s" % (when.capitalize(), entry["kind"]),
+                    "detail": _short(entry["subject"]), "priority": 2}, entry)
             for entry in entries]
+
+
+def _timed(chip, event):
+    """The chip with its event's start and end, for the page to mark as it approaches."""
+    if event.get("start") is not None and not event.get("all_day"):
+        chip.update(starts_at=event["start"], ends_at=event["end"])
+    return chip
 
 
 # --- personal calendar ---------------------------------------------------------------------
@@ -379,6 +428,10 @@ def personal_chips(now, events):
         if event["end"] <= now_ts or event["start"] >= after_tomorrow:
             continue
         day = today if event["start"] < day_starts[tomorrow] else tomorrow
+        if event.get("all_day") and day == today and now.hour >= ALL_DAY_SHOWN_UNTIL_HOUR:
+            if event["end"] <= day_starts[tomorrow]:
+                continue
+            day = tomorrow              # runs on into tomorrow: it is tomorrow's news now
         when = relative_day(day, today).capitalize()
         if event.get("all_day"):
             title = when
@@ -386,9 +439,41 @@ def personal_chips(now, events):
             title = "%s do %s" % (when, clock_time(event["end"]))
         else:
             title = "%s %s" % (when, clock_time(event["start"]))
-        chips.append({"icon": "calendar", "tone": "info", "title": title,
-                      "detail": _short(event.get("summary")), "priority": 2})
+        chips.append(_timed({"icon": "calendar", "tone": "info", "title": title,
+                             "detail": _short(event.get("summary")), "priority": 2}, event))
     return chips
+
+
+def week_ahead_chips(now, events, items, shown):
+    """The next tests and events after tomorrow, when fewer than EVENTS_SHOWN_AT_LEAST are shown.
+
+    `shown` is how many test and event chips today and tomorrow already have. Tests on the
+    next school day are left out: school_chips shows those, even after a weekend.
+    """
+    missing = EVENTS_SHOWN_AT_LEAST - shown
+    if missing <= 0:
+        return []
+    today = now.date()
+    first = today + timedelta(days=2)
+    last = today + timedelta(days=WEEK_AHEAD_DAYS)
+    tests, days_off = school_entries(items)
+    already = _next_school_day(today, days_off)
+    candidates = []
+    for day, entries in tests.items():
+        if first <= day <= last and day != already and is_school_day(day, days_off):
+            weekday = WEEKDAYS_SHORT[day.weekday()]
+            candidates += [(at_hour(day, 0), chip) for chip in _test_chips(entries, weekday)]
+    for event in events or []:
+        if at_hour(first, 0) <= event["start"] < at_hour(last + timedelta(days=1), 0):
+            weekday = WEEKDAYS_SHORT[local(event["start"]).weekday()].capitalize()
+            title = weekday if event.get("all_day") else "%s %s" % (weekday,
+                                                                    clock_time(event["start"]))
+            candidates.append((event["start"], _timed({"icon": "calendar", "tone": "info",
+                                                       "title": title,
+                                                       "detail": _short(event.get("summary"))},
+                                                      event)))
+    chosen = [chip for _, chip in sorted(candidates, key=lambda candidate: candidate[0])]
+    return [dict(chip, priority=WEEK_AHEAD_PRIORITY) for chip in chosen[:missing]]
 
 
 # --- shops, holidays, clocks ---------------------------------------------------------------
@@ -704,9 +789,11 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
     # On the outdoor scale, so the window rule compares like with like.
     inside = {"temperature": living["temperature"], "humidity": living["humidity"],
               "band": air_band(sensors.get("living_pm25"), sensors.get("living_pm10"))}
-    chips = (weather_chips(forecast, now_ts) + school_chips(now, schedule)
-             + personal_chips(now, calendar_events) + calendar_chips(now)
-             + pollen_chips(air_quality, now_ts))
+    near = school_chips(now, schedule) + personal_chips(now, calendar_events)
+    shown = sum(1 for chip in near if chip["icon"] in EVENT_ICONS)
+    chips = (weather_chips(forecast, now_ts) + near + calendar_chips(now)
+             + pollen_chips(air_quality, now_ts)
+             + week_ahead_chips(now, calendar_events, schedule, shown))
     chips.sort(key=lambda chip: chip["priority"])
     theme, theme_label = theme_of(today)
     today_row = _daily_for((forecast or {}).get("daily"), today)
