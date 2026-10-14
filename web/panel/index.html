@@ -51,14 +51,14 @@
     transition: filter 4s ease, transform 2s ease;
   }
 
-  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; min-height: 1.9rem; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; min-height: 2.8rem; }
   .when { display: flex; align-items: baseline; gap: 1.1rem; min-width: 0; }
   /* Fixed-width digits, so the seconds ticking over never shift the date beside them. */
-  #clock { font-size: 1.9rem; font-weight: 500; font-variant-numeric: tabular-nums;
+  #clock { font-size: 2.8rem; font-weight: 500; font-variant-numeric: tabular-nums;
            letter-spacing: 0.02em; }
   #clock .sec { font-size: 0.62em; }
-  #date { font-size: 1.45rem; color: var(--soft); letter-spacing: 0.01em; }
-  #special { font-size: 1.45rem; color: var(--accent); font-weight: 500; white-space: nowrap; }
+  #date { font-size: 2rem; color: var(--text); letter-spacing: 0.01em; }
+  #special { font-size: 2rem; color: var(--accent); font-weight: 500; white-space: nowrap; }
   #offline { font-size: 0.9rem; color: var(--muted); display: none; }
   #offline.on { display: inline; }
 
@@ -79,8 +79,8 @@
     .wx-row + .wx-row { border-top: 0; border-left: 1px solid #1c2026; padding-left: 1rem; }
     /* "body" outranks the landscape rules below. */
     body footer { --per-row: 2; }
-    body footer.dense { --per-row: 3; }
-    footer.dense .chip .badge { display: none; }
+    body footer.dense, body footer.crowded, body footer.packed { --per-row: 3; }
+    footer.dense .chip .badge, footer.crowded .chip .badge { display: none; }
   }
   .tile {
     background: var(--surface); border-radius: 1.4rem; padding: 1.1rem 1.2rem;
@@ -106,13 +106,33 @@
   .caption { font-size: 0.95rem; color: var(--muted); line-height: 1.15; }
   .word { font-size: 1.6rem; font-weight: 500; line-height: 1.15; }
   .humidity { display: flex; align-items: center; gap: 0.8rem; }
-  .humidity .drop { width: 3.5rem; height: 3.5rem; display: grid; place-items: center; }
-  .humidity .drop svg { width: 2.4rem; height: 2.4rem; }
+  .humidity .drop { flex: none; width: 3.5rem; height: 3.5rem; display: grid; place-items: center; }
+  .humidity .drop svg { width: 3.4rem; height: 3.4rem; }
   .humidity .value { font-size: 1.9rem; font-weight: 400; }
 
   #window { align-items: center; justify-content: center; text-align: center; gap: 0.7rem;
             background: linear-gradient(180deg, var(--tone-wash, transparent), var(--surface) 70%), var(--surface); }
   #window .art { width: 7.5rem; height: 7.5rem; color: var(--tone); }
+  /* Many notices: the tiles keep everything, smaller, rather than cut the humidity off --
+     a step at a time, as far as needed (fitTiles). */
+  body.busy .temp { font-size: 5.4rem; margin-top: 0.3rem; }
+  body.busy #window .art { width: 6rem; height: 6rem; }
+  body.busy .disc, body.busy .humidity .drop { width: 3.1rem; height: 3.1rem; }
+  body.busy .humidity .drop svg { width: 3rem; height: 3rem; }
+  body.tight .temp { font-size: 4.6rem; margin-top: 0.2rem; }
+  body.tight #window .art { width: 5rem; height: 5rem; }
+  body.tight .disc, body.tight .humidity .drop { width: 2.8rem; height: 2.8rem; }
+  body.tight .humidity .drop svg { width: 2.7rem; height: 2.7rem; }
+  body.tight .word { font-size: 1.35rem; }
+  body.tight .humidity .value { font-size: 1.6rem; }
+  body.squeezed .tile { padding-top: 0.7rem; padding-bottom: 0.7rem; }
+  body.squeezed .temp { font-size: 3.8rem; margin-top: 0; }
+  body.squeezed #window .art { width: 3.8rem; height: 3.8rem; }
+  body.squeezed #window .title { font-size: 1.2rem; margin-bottom: 0.2rem; }
+  body.squeezed .disc, body.squeezed .humidity .drop { width: 2.4rem; height: 2.4rem; font-size: 0.85em; }
+  body.squeezed .humidity .drop svg { width: 2.3rem; height: 2.3rem; }
+  body.squeezed .word { font-size: 1.15rem; }
+  body.squeezed .humidity .value { font-size: 1.35rem; }
   #window .title { font-size: 1.45rem; font-weight: 600; line-height: 1.15; color: var(--tone); margin-bottom: 0.4rem; }
   #window .detail { font-size: 1.1rem; color: var(--soft); }
   .flow { stroke-dasharray: 6 8; animation: flow 2.4s linear infinite; }
@@ -128,12 +148,14 @@
   .wx-note svg { width: 1.25rem; height: 1.25rem; flex: none; }
   .wx-note.rain { color: var(--rain); }
 
-  /* Every notice is shown: four to a row, more rows as needed, and the tiles above give up
-     the height. Past two rows they are drawn smaller, still four to a row: five cut the
-     titles short. */
-  footer { --per-row: 4; display: flex; gap: 0.8rem; flex-wrap: wrap; }
+  /* Every notice is shown, large and three to a row while there are few; more rows as
+     needed, with the tiles above giving up the height. Past two rows they go four to a row
+     and smaller, smaller again past two rows of four, and five to a row past three. */
+  footer { --per-row: 3; display: flex; gap: 0.8rem; flex-wrap: wrap; font-size: 1.3rem; }
   footer:empty { display: none; }
-  footer.dense { gap: 0.6rem; font-size: 0.86rem; }
+  footer.dense { --per-row: 4; gap: 0.6rem; font-size: 1.05rem; }
+  footer.crowded { --per-row: 4; gap: 0.6rem; font-size: 0.86rem; }
+  footer.packed { --per-row: 5; font-size: 0.82rem; }
   .chip { display: flex; align-items: center; gap: 0.6em; background: var(--surface); border-radius: 1.2rem;
           padding: 0.65em 0.7em 0.65em 0.6em; min-width: 0;
           flex: 0 1 calc((100% - (var(--per-row) - 1) * 0.8rem) / var(--per-row));
@@ -230,7 +252,9 @@ const SHIFT_STEPS = [[0, 0], [3, 2], [-2, 3], [-3, -2], [2, -3]];
 // More than three no longer reads from the couch; the board sends them most important first.
 // Past this many notices (two full rows) they are drawn smaller; a portrait screen fits
 // two to a row, so it gets there sooner.
-const DENSE_CHIPS_FROM = 9;
+const DENSE_CHIPS_FROM = 7;
+const CROWDED_CHIPS_FROM = 9;
+const PACKED_CHIPS_FROM = 13;
 const DENSE_CHIPS_FROM_PORTRAIT = 5;
 const NEW_YEAR_COUNTDOWN_FROM_HOUR = 23;
 const NEW_YEAR_FINAL_SECONDS = 60;
@@ -396,10 +420,29 @@ function airBlock(air) {
 
 const HUMIDITY_WORDS = { dry: ["sucho", "var(--warn)"], humid: ["wilgotno", "var(--rain)"] };
 
+// The drop's outline spans these y values in its 24-unit box; the water rises between them.
+const DROP_TOP_Y = 3;
+const DROP_BOTTOM_Y = 20;
+const DROP_PATH = "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z";
+const DROP_EMPTY_ALPHA = 0.14;
+
+// A drop filled to the humidity, like a gauge: half full at 50%.
+function fillingDrop(percent) {
+  const share = percent == null ? 0 : Math.min(Math.max(percent, 0), 100) / 100;
+  const level = DROP_BOTTOM_Y - share * (DROP_BOTTOM_Y - DROP_TOP_Y);
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><defs><clipPath id="drop-clip">
+          <path d="${DROP_PATH}"/></clipPath></defs>
+          <path d="${DROP_PATH}" fill="currentColor" fill-opacity="${DROP_EMPTY_ALPHA}"/>
+          <rect x="0" y="${level.toFixed(2)}" width="24" height="24" fill="currentColor"
+                clip-path="url(#drop-clip)"/>
+          <path d="${DROP_PATH}" fill="none" stroke="currentColor" stroke-width="1.4"
+                stroke-linejoin="round"/></svg>`;
+}
+
 function humidityBlock(living) {
   const [word, colour] = HUMIDITY_WORDS[living.humidity_state] || ["wilgotność", "var(--muted)"];
   const tint = HUMIDITY_WORDS[living.humidity_state] ? colour : "var(--rain)";
-  return `<div class="humidity"><div class="drop" style="color:${tint}">${ICONS.drop}</div>
+  return `<div class="humidity"><div class="drop" style="color:${tint}">${fillingDrop(living.humidity)}</div>
           <div><div class="caption" style="color:${colour}">${word}</div>
           <div class="value">${living.humidity == null ? "—" : Math.round(living.humidity) + "%"}</div></div></div>`;
 }
@@ -451,8 +494,12 @@ function renderWeather(periods) {
 function renderChips(chips) {
   const footer = document.getElementById("chips");
   const portrait = window.matchMedia("(orientation: portrait)").matches;
-  footer.classList.toggle("dense", (chips || []).length
-    >= (portrait ? DENSE_CHIPS_FROM_PORTRAIT : DENSE_CHIPS_FROM));
+  const count = (chips || []).length;
+  const crowded = !portrait && count >= CROWDED_CHIPS_FROM;
+  footer.classList.toggle("crowded", crowded);
+  footer.classList.toggle("packed", !portrait && count >= PACKED_CHIPS_FROM);
+  footer.classList.toggle("dense", !crowded
+    && count >= (portrait ? DENSE_CHIPS_FROM_PORTRAIT : DENSE_CHIPS_FROM));
   footer.innerHTML = (chips || []).map((chip) => {
     const details = [chip.detail, chip.note].filter(Boolean).map(escapeText).join(" · ");
     const timing = chip.starts_at ? ` data-start="${chip.starts_at}" data-end="${chip.ends_at}"` : "";
@@ -462,7 +509,26 @@ function renderChips(chips) {
             ${details ? `<div class="detail">${details}</div>` : ""}</div></div>`;
   }).join("");
   fitTitles(footer);
+  fitTiles();
   markApproaching();
+}
+
+// The notices take the height they need and the tiles get what is left; while a tile's
+// content does not fit, all tiles step down to smaller sizes.
+const TILE_STEPS = ["busy", "tight", "squeezed"];
+
+function tilesOverflow() {
+  return Array.from(document.querySelectorAll(".tile"))
+    .some((tile) => tile.scrollHeight > tile.clientHeight + 1);
+}
+
+function fitTiles() {
+  document.body.classList.remove(...TILE_STEPS);
+  for (const step of TILE_STEPS) {
+    if (!tilesOverflow()) return;
+    document.body.classList.remove(...TILE_STEPS);
+    document.body.classList.add(step);
+  }
 }
 
 // A title that does not fit its chip is set a step smaller until it does, down to a floor,
@@ -820,8 +886,12 @@ setInterval(shiftPixels, SHIFT_EVERY_MS);
 setInterval(tickCountdown, 1000);
 setInterval(markApproaching, APPROACH_CHECK_MS);
 // Widths measured before the web font arrives are the fallback font's: measure again after.
-if (document.fonts) document.fonts.ready.then(() => fitTitles(document.getElementById("chips")));
-window.addEventListener("resize", () => fitTitles(document.getElementById("chips")));
+function fitAll() {
+  fitTitles(document.getElementById("chips"));
+  fitTiles();
+}
+if (document.fonts) document.fonts.ready.then(fitAll);
+window.addEventListener("resize", fitAll);
 tickClock();
 setInterval(tickClock, 1000);
 scheduleNightlyReload();

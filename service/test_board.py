@@ -131,7 +131,8 @@ def event(start, end, summary, all_day=False):
 class PersonalCalendarTest(unittest.TestCase):
 
     def titles(self, now, events):
-        return [(chip["title"], chip["detail"]) for chip in board.personal_chips(now, events)]
+        """(when, what): what the event is is the chip's title, when it is the detail."""
+        return [(chip["detail"], chip["title"]) for chip in board.personal_chips(now, events)]
 
     def test_today_then_tomorrow(self):
         events = [event(moment(2026, 10, 15, 9), moment(2026, 10, 15, 10), "Dentysta"),
@@ -191,7 +192,7 @@ class AllDayAndWeekAheadTest(unittest.TestCase):
     def test_all_day_running_into_tomorrow_moves_to_tomorrow(self):
         events = [event(moment(2026, 10, 14, 0), moment(2026, 10, 16, 0), "Wyjazd", True)]
         chips = board.personal_chips(moment(2026, 10, 14, 19), events)
-        self.assertEqual(chips[0]["title"], "Jutro")
+        self.assertEqual((chips[0]["title"], chips[0]["detail"]), ("Wyjazd", "Jutro"))
 
     def test_fills_up_to_four_from_the_week(self):
         now = moment(2026, 10, 14, 19)
@@ -202,7 +203,7 @@ class AllDayAndWeekAheadTest(unittest.TestCase):
         items = [lesson("2026-10-20", "Matematyka")]
         chips = board.week_ahead_chips(now, events, items, 1)
         self.assertEqual([(chip["title"], chip["detail"]) for chip in chips],
-                         [("Pt. 17:00", "Angielski"), ("Niedz.", "Imieniny"),
+                         [("Angielski", "Pt. 17:00"), ("Imieniny", "Niedz."),
                           ("Wt. sprawdzian", "matematyka")])
 
     def test_nothing_added_with_four_shown(self):

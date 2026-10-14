@@ -439,9 +439,14 @@ def personal_chips(now, events):
             title = "%s do %s" % (when, clock_time(event["end"]))
         else:
             title = "%s %s" % (when, clock_time(event["start"]))
-        chips.append(_timed({"icon": "calendar", "tone": "info", "title": title,
-                             "detail": _short(event.get("summary")), "priority": 2}, event))
+        chips.append(_calendar_chip(event, title, 2))
     return chips
+
+
+def _calendar_chip(event, when, priority):
+    """What the event is, large; when it is, underneath."""
+    return _timed({"icon": "calendar", "tone": "info", "title": _short(event.get("summary")),
+                   "detail": when, "priority": priority}, event)
 
 
 def week_ahead_chips(now, events, items, shown):
@@ -468,10 +473,7 @@ def week_ahead_chips(now, events, items, shown):
             weekday = WEEKDAYS_SHORT[local(event["start"]).weekday()].capitalize()
             title = weekday if event.get("all_day") else "%s %s" % (weekday,
                                                                     clock_time(event["start"]))
-            candidates.append((event["start"], _timed({"icon": "calendar", "tone": "info",
-                                                       "title": title,
-                                                       "detail": _short(event.get("summary"))},
-                                                      event)))
+            candidates.append((event["start"], _calendar_chip(event, title, WEEK_AHEAD_PRIORITY)))
     chosen = [chip for _, chip in sorted(candidates, key=lambda candidate: candidate[0])]
     return [dict(chip, priority=WEEK_AHEAD_PRIORITY) for chip in chosen[:missing]]
 
