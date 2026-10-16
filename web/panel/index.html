@@ -108,7 +108,8 @@
   .humidity { display: flex; align-items: center; gap: 0.8rem; }
   .humidity .drop { flex: none; width: 3.5rem; height: 3.5rem; display: grid; place-items: center; }
   .humidity .drop svg { width: 3.4rem; height: 3.4rem; }
-  .humidity .value { font-size: 1.9rem; font-weight: 400; }
+  .humidity .value { font-size: 1.9rem; font-weight: 400; white-space: nowrap; }
+  .humidity .value .unit { font-size: 0.55em; color: var(--soft); }
 
   #window { align-items: center; justify-content: center; text-align: center; gap: 0.7rem;
             background: linear-gradient(180deg, var(--tone-wash, transparent), var(--surface) 70%), var(--surface); }
@@ -165,11 +166,12 @@
   /* A timed event drawing near: orange from an hour before, red and pulsing from fifteen
      minutes before, steady red while it is on. */
   .chip.soon { box-shadow: inset 0 0 0 2px var(--alert); }
-  .chip.imminent { box-shadow: inset 0 0 0 2px var(--bad); animation: chip-pulse 1.4s ease-in-out infinite; }
+  .chip.imminent { animation: chip-pulse 1.2s ease-in-out infinite; }
   .chip.now { box-shadow: inset 0 0 0 3px var(--bad); }
+  /* The outline fades in fully and out completely, with a glow at its peak. */
   @keyframes chip-pulse {
-    0%, 100% { box-shadow: inset 0 0 0 2px var(--bad), 0 0 0 0 rgba(248, 113, 113, 0); }
-    50% { box-shadow: inset 0 0 0 3px var(--bad), 0 0 0.9rem 0.15rem rgba(248, 113, 113, 0.6); }
+    0%, 100% { box-shadow: inset 0 0 0 4px rgba(248, 113, 113, 0), 0 0 0 0 rgba(248, 113, 113, 0); }
+    50% { box-shadow: inset 0 0 0 4px rgba(248, 113, 113, 1), 0 0 1.2rem 0.3rem rgba(248, 113, 113, 0.75); }
   }
   .chip .badge { flex: none; width: 2.5em; height: 2.5em; border-radius: 0.9em; display: grid; place-items: center;
                  background: var(--tone-wash); color: var(--tone); }
@@ -426,9 +428,18 @@ const DROP_BOTTOM_Y = 20;
 const DROP_PATH = "M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z";
 const DROP_EMPTY_ALPHA = 0.14;
 
-// A drop filled to the humidity, like a gauge: half full at 50%.
-function fillingDrop(percent) {
-  const share = percent == null ? 0 : Math.min(Math.max(percent, 0), 100) / 100;
+// The drop is full at saturated air of a room at this temperature, the most water a room's
+// air can hold: a fixed scale, so the fill follows the grams and not the room's warmth.
+const DROP_FULL_AT_C = 21;
+const MAGNUS_HPA = 6.112, MAGNUS_A = 17.62, MAGNUS_B_C = 243.12;
+const VAPOUR_G_K_PER_M3_HPA = 216.7, KELVIN_OFFSET = 273.15;
+const DROP_FULL_G_M3 = VAPOUR_G_K_PER_M3_HPA
+  * MAGNUS_HPA * Math.exp(MAGNUS_A * DROP_FULL_AT_C / (MAGNUS_B_C + DROP_FULL_AT_C))
+  / (KELVIN_OFFSET + DROP_FULL_AT_C);
+
+// A drop filled like a gauge, in g/m³ against DROP_FULL_G_M3 (about 18.3).
+function fillingDrop(grams) {
+  const share = grams == null ? 0 : Math.min(Math.max(grams / DROP_FULL_G_M3, 0), 1);
   const level = DROP_BOTTOM_Y - share * (DROP_BOTTOM_Y - DROP_TOP_Y);
   return `<svg viewBox="0 0 24 24" aria-hidden="true"><defs><clipPath id="drop-clip">
           <path d="${DROP_PATH}"/></clipPath></defs>
@@ -439,12 +450,18 @@ function fillingDrop(percent) {
                 stroke-linejoin="round"/></svg>`;
 }
 
+// Grams of water in a cubic metre of air: unlike %, it does not change when the room warms.
+function absoluteHumidityText(grams) {
+  if (grams == null) return "—";
+  return `${grams.toFixed(1).replace(".", ",")}<span class="unit"> g/m³</span>`;
+}
+
 function humidityBlock(living) {
   const [word, colour] = HUMIDITY_WORDS[living.humidity_state] || ["wilgotność", "var(--muted)"];
   const tint = HUMIDITY_WORDS[living.humidity_state] ? colour : "var(--rain)";
-  return `<div class="humidity"><div class="drop" style="color:${tint}">${fillingDrop(living.humidity)}</div>
+  return `<div class="humidity"><div class="drop" style="color:${tint}">${fillingDrop(living.absolute_humidity)}</div>
           <div><div class="caption" style="color:${colour}">${word}</div>
-          <div class="value">${living.humidity == null ? "—" : Math.round(living.humidity) + "%"}</div></div></div>`;
+          <div class="value">${absoluteHumidityText(living.absolute_humidity)}</div></div></div>`;
 }
 
 // --- rendering ------------------------------------------------------------------------------

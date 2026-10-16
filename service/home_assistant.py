@@ -2004,6 +2004,9 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             "living_temperature": store.recent_mean("t", LIVING_SENSOR_ID),
             "living_humidity": store.recent_mean("h", LIVING_SENSOR_ID),
         }
+        if sensors["living_temperature"] is not None and sensors["living_humidity"] is not None:
+            sensors["living_absolute_humidity"] = absolute_humidity_g_m3(
+                sensors["living_temperature"], sensors["living_humidity"])
         for channel in ("pm25", "pm10"):
             value = store.recent_mean("pm", channel, LIVING_DUST_NODE)
             sensors["living_" + channel] = calibrate_pm(channel, value) \

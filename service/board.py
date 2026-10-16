@@ -787,6 +787,7 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
     living = {"temperature": _rounded(sensors.get("living_temperature")),
               "humidity": _rounded(sensors.get("living_humidity"), 0),
               "humidity_state": humidity_state(sensors.get("living_humidity")),
+              "absolute_humidity": _rounded(sensors.get("living_absolute_humidity")),
               "air": living_air}
     # On the outdoor scale, so the window rule compares like with like.
     inside = {"temperature": living["temperature"], "humidity": living["humidity"],
