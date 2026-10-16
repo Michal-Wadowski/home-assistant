@@ -155,6 +155,12 @@ class PersonalCalendarTest(unittest.TestCase):
         self.assertEqual(self.titles(moment(2026, 10, 14, 15), events),
                          [("Jutro", "Urodziny Ani")])
 
+    def test_tomorrow_marked_later_today_not(self):
+        events = [event(moment(2026, 10, 14, 17), moment(2026, 10, 14, 18), "Basen"),
+                  event(moment(2026, 10, 15, 9), moment(2026, 10, 15, 10), "Dentysta")]
+        chips = board.personal_chips(moment(2026, 10, 14, 15), events)
+        self.assertEqual([chip["later"] for chip in chips], [False, True])
+
     def test_none_left_out(self):
         events = [event(moment(2026, 10, 14, hour), moment(2026, 10, 14, hour + 1), str(hour))
                   for hour in range(16, 22)]

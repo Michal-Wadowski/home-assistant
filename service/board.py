@@ -369,7 +369,7 @@ def school_chips(now, items):
     if off_run and off_run[0] <= today + timedelta(days=1):
         chips.append(_day_off_chip(off_run[0], off_run[-1], days_off, today))
     if next_school_day in tests:
-        chips += _test_chips(tests[next_school_day], relative_day(next_school_day, today))
+        chips += _test_chips(tests[next_school_day], relative_day(next_school_day, today), True)
     return chips
 
 
@@ -387,13 +387,14 @@ def _day_off_chip(first, last, days_off, today):
     if last != first:
         when += "–" + WEEKDAYS_SHORT[last.weekday()]
     return {"icon": "school-off", "tone": "good", "title": "%s wolne" % when.capitalize(),
-            "detail": _short(days_off.get(first)), "priority": 1}
+            "detail": _short(days_off.get(first)), "priority": 1, "later": first > today}
 
 
-def _test_chips(entries, when):
+def _test_chips(entries, when, later=False):
+    """`later`: not today's, so the page shows it fainter than today's."""
     return [_timed({"icon": "test", "tone": "warn",
                     "title": "%s %s" % (when.capitalize(), entry["kind"]),
-                    "detail": _short(entry["subject"]), "priority": 2}, entry)
+                    "detail": _short(entry["subject"]), "priority": 2, "later": later}, entry)
             for entry in entries]
 
 
@@ -439,14 +440,14 @@ def personal_chips(now, events):
             title = "%s do %s" % (when, clock_time(event["end"]))
         else:
             title = "%s %s" % (when, clock_time(event["start"]))
-        chips.append(_calendar_chip(event, title, 2))
+        chips.append(_calendar_chip(event, title, 2, day != today))
     return chips
 
 
-def _calendar_chip(event, when, priority):
-    """What the event is, large; when it is, underneath."""
+def _calendar_chip(event, when, priority, later):
+    """What the event is, large; when it is, underneath. `later`: not today's."""
     return _timed({"icon": "calendar", "tone": "info", "title": _short(event.get("summary")),
-                   "detail": when, "priority": priority}, event)
+                   "detail": when, "priority": priority, "later": later}, event)
 
 
 def week_ahead_chips(now, events, items, shown):
@@ -467,13 +468,14 @@ def week_ahead_chips(now, events, items, shown):
     for day, entries in tests.items():
         if first <= day <= last and day != already and is_school_day(day, days_off):
             weekday = WEEKDAYS_SHORT[day.weekday()]
-            candidates += [(at_hour(day, 0), chip) for chip in _test_chips(entries, weekday)]
+            candidates += [(at_hour(day, 0), chip) for chip in _test_chips(entries, weekday, True)]
     for event in events or []:
         if at_hour(first, 0) <= event["start"] < at_hour(last + timedelta(days=1), 0):
             weekday = WEEKDAYS_SHORT[local(event["start"]).weekday()].capitalize()
             title = weekday if event.get("all_day") else "%s %s" % (weekday,
                                                                     clock_time(event["start"]))
-            candidates.append((event["start"], _calendar_chip(event, title, WEEK_AHEAD_PRIORITY)))
+            candidates.append((event["start"], _calendar_chip(event, title, WEEK_AHEAD_PRIORITY,
+                                                              True)))
     chosen = [chip for _, chip in sorted(candidates, key=lambda candidate: candidate[0])]
     return [dict(chip, priority=WEEK_AHEAD_PRIORITY) for chip in chosen[:missing]]
 

@@ -163,6 +163,8 @@
           box-shadow: inset 0 0 0 1px var(--tone-edge); }
   footer.dense .chip { flex-basis: calc((100% - (var(--per-row) - 1) * 0.6rem) / var(--per-row));
                        border-radius: 1em; }
+  /* Tomorrow's and later events, fainter than today's. */
+  .chip.later { opacity: 0.6; }
   /* A timed event drawing near: orange from an hour before, red and pulsing from fifteen
      minutes before, steady red while it is on. */
   .chip.soon { box-shadow: inset 0 0 0 2px var(--alert); }
@@ -520,7 +522,7 @@ function renderChips(chips) {
   footer.innerHTML = (chips || []).map((chip) => {
     const details = [chip.detail, chip.note].filter(Boolean).map(escapeText).join(" · ");
     const timing = chip.starts_at ? ` data-start="${chip.starts_at}" data-end="${chip.ends_at}"` : "";
-    return `<div class="chip ${chip.tone}" style="${toneStyle(chip.tone)}"${timing}>
+    return `<div class="chip ${chip.tone}${chip.later ? " later" : ""}" style="${toneStyle(chip.tone)}"${timing}>
             <div class="badge">${ICONS[chip.icon] || ""}</div>
             <div class="text"><div class="title">${escapeText(chip.title)}</div>
             ${details ? `<div class="detail">${details}</div>` : ""}</div></div>`;
