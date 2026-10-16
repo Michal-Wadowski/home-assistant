@@ -265,20 +265,25 @@ class WindowTest(unittest.TestCase):
         result = self.advice(moment(2026, 7, 1, 14), inside_t=27, outside_t=20, band_now=3)
         self.assertEqual((result["level"], result["state"]), ("warn", "closed"))
 
-    def test_smog_forecast_within_horizon(self):
+    def test_smog_forecast_ignored_by_day(self):
         at = moment(2026, 10, 13, 14)
-        result = self.advice(at, forecast=[(at.timestamp() + 2 * HOUR, 3)])
-        self.assertEqual(result["detail"], "smog od 16")
+        result = self.advice(at, forecast=[(at.timestamp() + 1 * HOUR, 3)])
+        self.assertNotEqual(result["detail"], "smog od 15")
 
-    def test_smog_after_horizon_ignored_by_day(self):
-        at = moment(2026, 10, 13, 10)
-        result = self.advice(at, forecast=[(at.timestamp() + 6 * HOUR, 3)])
-        self.assertNotEqual(result["state"], "closed")
-
-    def test_evening_horizon_reaches_morning(self):
+    def test_smog_forecast_ignored_in_the_evening(self):
         at = moment(2026, 10, 13, 21)
-        result = self.advice(at, forecast=[(at.timestamp() + 6 * HOUR, 3)])
+        result = self.advice(at, forecast=[(at.timestamp() + 2 * HOUR, 3)])
+        self.assertNotIn("smog", result["detail"])
+
+    def test_night_forecast_reaches_morning(self):
+        at = moment(2026, 10, 13, 22)
+        result = self.advice(at, forecast=[(at.timestamp() + 5 * HOUR, 3)])
         self.assertEqual(result["detail"], "smog od 3")
+
+    def test_forecast_after_morning_ignored_at_night(self):
+        at = moment(2026, 10, 14, 1)
+        result = self.advice(at, forecast=[(at.timestamp() + 7 * HOUR, 3)])
+        self.assertNotIn("smog", result["detail"])
 
     def test_cold_night_suggests_closing(self):
         result = self.advice(moment(2026, 10, 13, 21), inside_t=22, outside_t=6)

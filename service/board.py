@@ -50,9 +50,10 @@ TEMPERATURE_MARGIN_C = 1
 COLD_OUTSIDE_C = 10
 # An overnight low under this and a window left open makes a cold morning.
 COLD_NIGHT_C = 12
-# How far ahead the smog forecast is checked by day; in the evening it runs to morning.
-DAY_SMOG_HORIZON_HOURS = 3
 EVENING_ADVICE_FROM_HOUR = 20
+# From this hour until morning the smog forecast counts too, up to MORNING_HOUR: a window
+# left open for the night is open for all of it. Earlier, only the air now decides.
+NIGHT_SMOG_FORECAST_FROM_HOUR = 22
 MORNING_HOUR = 7
 WET_MM = 0.2
 WET_PROBABILITY = 40
@@ -686,10 +687,10 @@ def _advice(level, state, title, detail, night=False):
 def window_advice(now_ts, inside, outside_temperature, outside_band, band_forecast, hourly):
     """Whether this is a good moment to open the living-room window.
 
-    Smog decides first: air that is bad now, or will be within the horizon, keeps it shut
-    whatever the temperatures say. The horizon is a few hours by day; in the evening it
-    runs to the morning, because a window left open overnight is open for all of it -- which
-    is also why a cold night outweighs a stuffy room then. Only after that does comfort
+    Smog decides first: air that is bad now keeps it shut whatever the temperatures say, and
+    at night so does smog forecast before the morning, because a window left open overnight
+    is open for all of it -- which is also why a cold night outweighs a stuffy room in the
+    evening. By day and in the evening the air now is what counts. Only after that does comfort
     count: cooling a warm room, drying a humid one, or a short burst in the cold.
     Phrased as suggestions, never orders. None when the outdoor air is unknown.
     """
@@ -697,17 +698,15 @@ def window_advice(now_ts, inside, outside_temperature, outside_band, band_foreca
         return None
     now = local(now_ts)
     evening = now.hour >= EVENING_ADVICE_FROM_HOUR or now.hour < DAYTIME_FIRST_HOUR
-    if evening:
-        morning = now.date() + timedelta(days=0 if now.hour < DAYTIME_FIRST_HOUR else 1)
-        horizon_end = at_hour(morning, MORNING_HOUR)
-    else:
-        horizon_end = now_ts + DAY_SMOG_HORIZON_HOURS * SECONDS_PER_HOUR
+    morning = now.date() + timedelta(days=0 if now.hour < DAYTIME_FIRST_HOUR else 1)
+    horizon_end = at_hour(morning, MORNING_HOUR)
+    night = now.hour >= NIGHT_SMOG_FORECAST_FROM_HOUR or now.hour < DAYTIME_FIRST_HOUR
     inside_temperature = inside.get("temperature")
     if outside_band >= SMOG_BAND:
         return _advice("bad" if outside_band >= BAD_SMOG_BAND else "warn", "closed",
                        "Lepiej zamknięte", "smog", evening)
     coming = [(ts, value) for ts, value in band_forecast or []
-              if now_ts < ts < horizon_end and value >= SMOG_BAND]
+              if night and now_ts < ts < horizon_end and value >= SMOG_BAND]
     if coming:
         return _advice("warn", "closed", "Lepiej zamknięte",
                        "smog od %d" % local(coming[0][0]).hour, evening)
