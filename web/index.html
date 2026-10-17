@@ -76,6 +76,9 @@
   .chart .axis-quality { fill: var(--series-ok); }
   /* Absolute humidity takes its room's colour, dashed: colour says where, dash says what. */
   .chart .trace.dashed { stroke-dasharray: 6 4; }
+  /* A secondary reading on a two-scale panel (RH beside g/m3): its room colour, see-through. */
+  .chart .trace.faint { stroke-opacity: .4; }
+  .chart .band.faint { opacity: .08; }
   .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
@@ -120,6 +123,24 @@
                                                                      transparent 4px 7px); }
   .readout { color: var(--muted); font-size: 12px; min-height: 18px;
              font-variant-numeric: tabular-nums; }
+  .legend span.swatch.faint { opacity: .45; }
+  /* The reading under the cursor, below its own chart: one chart at a time, in full colour. */
+  .chart-readout { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px;
+                   min-height: 20px; font-size: 13px; color: var(--fg);
+                   font-variant-numeric: tabular-nums; }
+  .chart-readout .when { color: var(--muted); font-weight: 600; }
+  .chart-readout b { font-size: 14px; }
+  .chart-readout small { color: var(--muted); }
+  .chart-readout span.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+                               margin-right: 5px; background: currentColor; }
+  .chart-readout span.swatch.dashed { height: 3px; width: 13px; vertical-align: 3px; border-radius: 0;
+                                      background: repeating-linear-gradient(90deg, currentColor 0 4px,
+                                                                            transparent 4px 7px); }
+  .chart-readout span.swatch.faint { opacity: .45; }
+  /* Filled in, the reading is a box of its own under its chart, so it never reads as part
+     of the next chart's legend. */
+  .chart-readout:not(:empty) { background: var(--panel); border: 1px solid var(--line);
+                               border-radius: 8px; padding: 2px 10px; }
   /* THE DASHBOARD: the range and all four charts on one screen. Sized to the viewport, the
      charts taking whatever height is left, so a landscape kiosk -- a Fire HD 8 is about
      960x600 CSS px -- shows every chart without scrolling; rooms, devices and controls
@@ -137,12 +158,24 @@
   .chart-cell { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .chart-cell .legend { margin: 2px 0 0; gap: 4px 12px; font-size: 12px; }
   .chart-cell .chart { flex: 1; min-height: 0; height: 100%; }
+  /* A fixed two-line slot, filled or not, so a reading appearing never resizes the chart. */
+  .chart-cell .chart-readout { flex: none; box-sizing: border-box; height: 42px; margin: 2px 0 6px;
+                               overflow: hidden; align-content: center; font-size: 12px;
+                               gap: 0 10px; line-height: 18px; }
+  .chart-cell .chart-readout b { font-size: 12px; }
   /* Portrait or narrow: one chart per row, fixed height, and the page scrolls. */
   @media (orientation: portrait), (max-width: 760px) {
     .dashboard { height: auto; min-height: 0; }
     .charts { grid-template-columns: 1fr; grid-template-rows: none; }
     .chart-cell .chart { flex: none; height: 220px; }
     .history-bar .readout { white-space: normal; }
+    .chart-readout, .chart-cell .chart-readout { font-size: 15px; gap: 4px 16px; min-height: 0;
+                                                 height: auto; flex-wrap: wrap; white-space: normal; }
+    .chart-readout:not(:empty) { padding: 8px 12px; margin-top: 4px; }
+    /* One chart per row: a rule and some air between them, so each chart starts clearly. */
+    .chart-cell + .chart-cell { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+    .chart-readout b, .chart-cell .chart-readout b { font-size: 16px; }
+    .chart-cell .chart-readout { line-height: 1.5; margin-bottom: 0; }
   }
   /* Air cleaner. The pressed button is what the node is asked to run; a button that is
      pressed but not yet confirmed by the node is outlined only, so a click never looks
@@ -195,19 +228,23 @@
   <div class="chart-cell">
     <div class="legend" id="legend"></div>
     <svg class="chart" id="tempChart" role="img" aria-label="Temperature history"></svg>
+    <div class="chart-readout" id="tempReadout"></div>
   </div>
   <div class="chart-cell">
     <div class="legend" id="humidityLegend"></div>
     <svg class="chart" id="humidityChart" role="img" aria-label="Humidity history"></svg>
+    <div class="chart-readout" id="humidityReadout"></div>
   </div>
   <div class="chart-cell">
     <div class="legend" id="dustLegend"></div>
     <svg class="chart" id="dustChart" role="img" aria-label="Dust history"></svg>
+    <div class="chart-readout" id="dustReadout"></div>
   </div>
   <div class="chart-cell">
     <div class="legend" id="batteryLegend"></div>
     <svg class="chart" id="batteryChart" role="img"
          aria-label="Battery voltage and link quality history"></svg>
+    <div class="chart-readout" id="batteryReadout"></div>
   </div>
 </div>
 </div>
@@ -1284,10 +1321,10 @@ function chartSize(svgId, panel) {
            height: Math.round(svg.clientHeight) || panel.height };
 }
 
-// The charts' common time axis: the history window, extended into the future while there
-// is a forecast to draw there. Every chart shares it, so their times still line up.
-function timeAxis() {
-  const ahead = forecast && Array.isArray(forecast.hourly)
+// A chart's time axis: the history window, extended into the future only on a panel that
+// has a forecast to draw there (the temperature); the others end at "now".
+function timeAxis(panel) {
+  const ahead = panel && panel.forecast && forecast && Array.isArray(forecast.hourly)
     ? rangeHours * HOUR * FORECAST_AHEAD_FRACTION : 0;
   return { from: history.from, now: history.to, to: history.to + ahead };
 }
@@ -1295,7 +1332,7 @@ function timeAxis() {
 function drawChart(svgId, panel) {
   const svg = el(svgId);
   if (!history) return;
-  const axis = timeAxis();
+  const axis = timeAxis(panel);
   const { width, height } = chartSize(svgId, panel);
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   const plotHeight = height - PAD_TOP - PAD_BOTTOM;
@@ -1397,7 +1434,7 @@ function humidityTraces() {
   const humidity = (history && history.humidity) || {};
   return Object.keys(humidity).sort().map((identifier) => ({
     key: HUMIDITY_KEY_PREFIX + identifier,
-    name: `${placeNameOf(identifier)} humidity`,
+    name: `${placeNameOf(identifier)} RH`,
     className: placeClassOf(identifier),
     points: humidity[identifier],
   })).filter((trace) => trace.points.length);
@@ -1412,12 +1449,12 @@ function derivedTraces(series, prefix, suffix) {
   })).filter((trace) => trace.points.length);
 }
 
-// The model's outside temperature, dashed in the outside colour, across the whole axis: in
+// The model's outside temperature, faint in the outside colour, across the whole axis: in
 // the past it lies under the measured line, which shows how far off the model runs; past
 // "now" it is the forecast.
 function forecastTrace() {
   if (!history || !forecast || !Array.isArray(forecast.hourly)) return [];
-  const axis = timeAxis();
+  const axis = timeAxis({ forecast: true });
   const points = forecast.hourly
     .filter((hour) => typeof hour.temperature_2m === "number"
                       && hour.ts >= axis.from && hour.ts <= axis.to)
@@ -1428,7 +1465,7 @@ function forecastTrace() {
   const ahead = aheadMinutes >= SECONDS_PER_MINUTE
     ? `+${Math.round(aheadMinutes / SECONDS_PER_MINUTE)} h` : `+${aheadMinutes} min`;
   return points.length ? [{ key: "forecast", name: `forecast ${ahead}`, points,
-                            className: `${placeClassOf("1A539D")} dashed` }] : [];
+                            className: `${placeClassOf("1A539D")} faint` }] : [];
 }
 
 function batteryTrace() {
@@ -1444,14 +1481,14 @@ function dustTraces() {
     .filter((trace) => trace.points.length);
 }
 
-// Airly's outdoor PM on the same axis: the same colour per fraction, dashed for outdoors,
+// Airly's outdoor PM on the same axis: the same colour per fraction, faint for outdoors,
 // so indoor against outdoor reads straight off the chart.
 function outdoorDustTraces() {
   const outdoor = (history && history.outdoor_dust) || {};
   return DUST_SERIES
     .map((series) => ({ key: OUTDOOR_KEY_PREFIX + series.key,
                         name: `out ${series.name}`,
-                        className: `${series.className} dashed`,
+                        className: `${series.className} faint`,
                         points: outdoor[series.key] || [] }))
     .filter((trace) => trace.points.length);
 }
@@ -1507,19 +1544,22 @@ function panels() {
   const battery = batteryTrace();
   const link = linkTraces();
   const dust = dustTraces().concat(outdoorDustTraces());
-  const humidity = humidityTraces();
-  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "abs.")
-    .map((trace) => ({ ...trace, className: `${placeClassOf(trace.key
-      .slice(ABSOLUTE_KEY_PREFIX.length))} dashed` }));
+  // Relative humidity is the secondary reading: the same room colour, drawn faint.
+  const humidity = humidityTraces().map((trace) => ({ ...trace, className: `${trace.className} faint` }));
+  const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "")
+    .map((trace) => ({ ...trace, name: trace.name.trim(), className: placeClassOf(trace.key
+      .slice(ABSOLUTE_KEY_PREFIX.length)) }));
   return [
-    { svgId: "tempChart", legendId: "legend", height: TEMP_HEIGHT,
+    { svgId: "tempChart", legendId: "legend", readoutId: "tempReadout", height: TEMP_HEIGHT,
+      forecast: true,
       empty: "no temperatures recorded yet",
       groups: [{ key: "temperature", traces: temperatures,
                  extent: extentOf(temperatures, MIN_TEMP_SPAN_C) }] },
     // Battery and link quality share a panel with a scale each: volts on the left, percent
     // on the right. Quality's extent is fixed whether or not there is data, so the panel
     // still draws a 0-100% axis before the first frame carrying an attempt number arrives.
-    { svgId: "batteryChart", legendId: "batteryLegend", height: BATTERY_LINK_HEIGHT,
+    { svgId: "batteryChart", legendId: "batteryLegend", readoutId: "batteryReadout",
+      height: BATTERY_LINK_HEIGHT,
       empty: "nothing recorded yet",
       note: link.length ? "" : "no link data yet \u2014 waiting for frames that carry an "
                              + "attempt number",
@@ -1528,18 +1568,19 @@ function panels() {
         // The tablet's battery is a percentage too, so it shares the right-hand axis.
         { key: "quality", traces: link.concat(tabletTrace()), extent: LINK_EXTENT },
       ] },
-    { svgId: "humidityChart", legendId: "humidityLegend", height: HUMIDITY_HEIGHT,
+    { svgId: "humidityChart", legendId: "humidityLegend", readoutId: "humidityReadout",
+      height: HUMIDITY_HEIGHT,
       empty: "no humidity readings yet",
-      note: humidity.length ? "" : "no humidity readings yet",
+      note: humidity.length || absolute.length ? "" : "no humidity readings yet",
       groups: [
-        { key: "humidity", traces: humidity,
-          extent: extentOf(humidity, MIN_HUMIDITY_SPAN_PERCENT) },
-        // RH swings with temperature at constant moisture; this does not, so a rise on it
-        // is water actually added to the room.
+        // Absolute humidity leads, with the gridlines: RH swings with temperature at constant
+        // moisture and this does not, so a rise on it is water actually added to the room.
         { key: "absolute", traces: absolute,
           extent: extentOf(absolute, MIN_ABSOLUTE_SPAN_G_M3) },
+        { key: "humidity", traces: humidity,
+          extent: extentOf(humidity, MIN_HUMIDITY_SPAN_PERCENT) },
       ] },
-    { svgId: "dustChart", legendId: "dustLegend", height: DUST_HEIGHT,
+    { svgId: "dustChart", legendId: "dustLegend", readoutId: "dustReadout", height: DUST_HEIGHT,
       empty: "no dust readings yet",
       note: dust.length ? "" : "no dust readings yet",
       groups: [{ key: "dust", traces: dust, extent: dustExtent(dust) }] },
@@ -1572,11 +1613,10 @@ function renderRanges() {
   });
 }
 
-// Nearest bucket to the cursor, reported for every trace at once so the two charts read
-// as one picture rather than two things that happen to be stacked.
-function nearestAt(ts) {
+// Nearest bucket to the cursor on one panel's traces.
+function nearestAt(panel, ts) {
   const rows = [];
-  panels().flatMap(tracesOf).forEach((trace) => {
+  tracesOf(panel).forEach((trace) => {
     let best = null;
     trace.points.forEach((point) => {
       if (!best || Math.abs(point.ts - ts) < Math.abs(best.ts - ts)) best = point;
@@ -1588,30 +1628,64 @@ function nearestAt(ts) {
   return rows;
 }
 
-function drawHover(ts, rows) {
-  panels().forEach((panel) => {
-    const group = el(panel.svgId).querySelector(`#${panel.svgId}Hover`);
-    if (!group) return;
-    if (!rows.length) { group.innerHTML = ""; return; }
-    const { width, height } = chartSize(panel.svgId, panel);
-    const axis = timeAxis();
-    const span = Math.max(1, axis.to - axis.from);
-    const x = PAD_LEFT + ((ts - axis.from) / span) * (width - PAD_LEFT - PAD_RIGHT);
-    const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
-                 + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
-    const plotHeight = height - PAD_TOP - PAD_BOTTOM;
-    rows.forEach((row) => {
-      // Each marker is placed on its own trace's scale, or a volts reading would be drawn
-      // against the percent axis and land somewhere meaningless.
-      const axis = groupFor(panel, row.trace.key);
-      if (!axis || !axis.extent) return;
-      const y = PAD_TOP + (1 - (row.point.mean - axis.extent.low)
-              / (axis.extent.high - axis.extent.low)) * plotHeight;
-      parts.push(`<circle class="marker ${row.trace.className}" `
-               + `cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${MARKER_RADIUS}"/>`);
-    });
-    group.innerHTML = parts.join("");
+function drawHover(panel, ts, rows) {
+  const group = el(panel.svgId).querySelector(`#${panel.svgId}Hover`);
+  if (!group) return;
+  if (!rows.length) { group.innerHTML = ""; return; }
+  const { width, height } = chartSize(panel.svgId, panel);
+  const axis = timeAxis(panel);
+  const span = Math.max(1, axis.to - axis.from);
+  const x = PAD_LEFT + ((ts - axis.from) / span) * (width - PAD_LEFT - PAD_RIGHT);
+  const parts = [`<line class="crosshair" x1="${x.toFixed(1)}" y1="${PAD_TOP}" `
+               + `x2="${x.toFixed(1)}" y2="${height - PAD_BOTTOM}"/>`];
+  const plotHeight = height - PAD_TOP - PAD_BOTTOM;
+  rows.forEach((row) => {
+    // Each marker is placed on its own trace's scale, or a volts reading would be drawn
+    // against the percent axis and land somewhere meaningless.
+    const scale = groupFor(panel, row.trace.key);
+    if (!scale || !scale.extent) return;
+    const y = PAD_TOP + (1 - (row.point.mean - scale.extent.low)
+            / (scale.extent.high - scale.extent.low)) * plotHeight;
+    parts.push(`<circle class="marker ${row.trace.className}" `
+             + `cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${MARKER_RADIUS}"/>`);
   });
+  group.innerHTML = parts.join("");
+}
+
+// The reading under the cursor, shown below its own chart only: the time, then each
+// trace's value -- short enough to read on a phone.
+function readoutHtml(ts, rows) {
+  const time = new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `<span class="when">${time}</span>` + rows.map((row) => {
+    // A quality figure on its own says a dip happened but not which fault caused it, and
+    // the two are fixed in completely different places.
+    const why = row.trace.key === "quality" && typeof row.point.delivery === "number"
+      ? ` <small>${(row.point.delivery * 100).toFixed(0)}% delivered</small>` : "";
+    return `<span><span class="swatch ${row.trace.className}"></span>${svgEscape(row.trace.name)} `
+         + `<b>${formatValue(row.trace.key, row.point.mean)}</b>${why}</span>`;
+  }).join("");
+}
+
+let hoveredPanel = null;
+let hoveredTs = 0;
+
+function showHover(svgId, ts) {
+  const panel = panels().find((candidate) => candidate.svgId === svgId);
+  if (!panel) return;
+  if (hoveredPanel !== svgId) clearHover();
+  hoveredPanel = svgId;
+  hoveredTs = ts;
+  const rows = nearestAt(panel, ts);
+  drawHover(panel, ts, rows);
+  el(panel.readoutId).innerHTML = rows.length ? readoutHtml(ts, rows) : "";
+}
+
+function clearHover() {
+  if (!hoveredPanel) return;
+  const panel = panels().find((candidate) => candidate.svgId === hoveredPanel);
+  if (panel) drawHover(panel, 0, []);
+  el(`${hoveredPanel.replace("Chart", "")}Readout`).innerHTML = "";
+  hoveredPanel = null;
 }
 
 function attachHover() {
@@ -1619,6 +1693,7 @@ function attachHover() {
     const svg = el(svgId);
     svg.onpointermove = (event) => {
       if (!history) return;
+      const panel = panels().find((candidate) => candidate.svgId === svgId);
       const point = svg.createSVGPoint();
       point.x = event.clientX;
       point.y = event.clientY;
@@ -1626,32 +1701,13 @@ function attachHover() {
       const local = point.matrixTransform(svg.getScreenCTM().inverse());
       const width = Math.round(svg.clientWidth) || CHART_WIDTH;
       const fraction = (local.x - PAD_LEFT) / (width - PAD_LEFT - PAD_RIGHT);
-      const axis = timeAxis();
-      const ts = axis.from + Math.min(1, Math.max(0, fraction)) * (axis.to - axis.from);
-      const rows = nearestAt(ts);
-      drawHover(ts, rows);
-      el("readout").innerHTML = rows.length
-        ? `${new Date(ts * 1000).toLocaleString()} — ` + rows.map((row) => {
-            const range = row.point.max > row.point.min
-              ? ` (${formatValue(row.trace.key, row.point.min)}–`
-                + `${formatValue(row.trace.key, row.point.max)})`
-              : "";
-            // A quality figure on its own says a dip happened but not which fault caused
-            // it, and the two are fixed in completely different places.
-            const why = row.trace.key === "quality"
-                     && typeof row.point.delivery === "number"
-              ? ` [${(row.point.delivery * 100).toFixed(0)}% delivered, `
-                + `${row.point.attempts_per_reading.toFixed(2)} sends each`
-                + (row.point.missed ? `, ${row.point.missed} missed` : "") + "]"
-              : "";
-            return `${svgEscape(row.trace.name)} `
-                 + `<b>${formatValue(row.trace.key, row.point.mean)}</b>${range}${why}`;
-          }).join(" · ")
-        : "&nbsp;";
+      const axis = timeAxis(panel);
+      showHover(svgId, axis.from + Math.min(1, Math.max(0, fraction)) * (axis.to - axis.from));
     };
-    svg.onpointerleave = () => {
-      drawHover(0, []);
-      el("readout").innerHTML = "&nbsp;";
+    svg.onpointerdown = svg.onpointermove;
+    // A mouse leaving clears it; a finger lifting keeps it, until another chart is touched.
+    svg.onpointerleave = (event) => {
+      if (event.pointerType === "mouse") clearHover();
     };
   });
 }
@@ -1663,6 +1719,9 @@ function redrawCharts() {
   // line changes the height the chart then measures.
   renderLegends(list);
   list.forEach((panel) => drawChart(panel.svgId, panel));
+  // A redraw (the 15 s refresh, or a resize as the readout below a chart grows) wipes the
+  // crosshair; a reading picked by a finger stays up, from the new data.
+  if (hoveredPanel) showHover(hoveredPanel, hoveredTs);
 }
 
 // A chart drawn at its pixel size has to be redrawn when that size changes -- a rotation,
@@ -1674,25 +1733,35 @@ new ResizeObserver(() => {
   requestAnimationFrame(() => { redrawPending = false; redrawCharts(); });
 }).observe(document.getElementById("charts"));
 
+// A newer request (a range switched while one was loading) wins: an older answer arriving
+// late is dropped, or the chart would show the previous range under the new button.
+let historyRequest = 0;
+
 async function refreshHistory() {
+  const request = ++historyRequest;
+  const hours = rangeHours;
   try {
     // link_src: the quality curve is the temperature node's link. Two nodes in different
     // places have two different links, and one score over both would describe neither.
     const [response, forecastResponse] = await Promise.all([
-      fetch(`${HISTORY}?hours=${rangeHours}&link_src=${SENSOR}`),
+      fetch(`${HISTORY}?hours=${hours}&link_src=${SENSOR}`),
       fetch(FORECAST).catch(() => null),
     ]);
     if (!response.ok) throw new Error("HTTP " + response.status);
-    history = await response.json();
-    forecast = forecastResponse && forecastResponse.ok ? await forecastResponse.json() : null;
+    const loaded = await response.json();
+    const loadedForecast = forecastResponse && forecastResponse.ok ? await forecastResponse.json() : null;
+    if (request !== historyRequest) return;
+    history = loaded;
+    forecast = loadedForecast;
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
     seriesOrder = Object.keys(history.sensors)
       .filter((identifier) => !RETIRED_SENSORS.has(identifier)).sort();
+    el("readout").innerHTML = "&nbsp;";
     redrawCharts();
   } catch (error) {
     // Its own failure, reported in its own place: the banner belongs to the live cards
     // and a chart that cannot load says nothing about whether the sensor is alive.
-    el("readout").textContent = "history unavailable: " + error.message;
+    if (request === historyRequest) el("readout").textContent = "history unavailable: " + error.message;
   }
 }
 
