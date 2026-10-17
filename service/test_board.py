@@ -343,6 +343,37 @@ class WeatherTest(unittest.TestCase):
         periods = board.weather_periods(forecast, moment(2026, 10, 13, 14, 30).timestamp())
         self.assertEqual(periods[0]["precipitation"], "pada do 16")
 
+    def set_codes(self, forecast, day, codes_by_hour):
+        for hour in forecast["hourly"]:
+            when = board.local(hour["ts"])
+            if when.date() == day and when.hour in codes_by_hour:
+                hour["weather_code"] = codes_by_hour[when.hour]
+
+    def test_today_icon_is_the_coming_hours_not_the_morning_fog(self):
+        forecast = self.forecast(date(2026, 10, 17), weather_code=0)
+        for row in forecast["daily"]:
+            row["weather_code"] = 45
+        self.set_codes(forecast, date(2026, 10, 17), {6: 45, 7: 45, 8: 45})
+        self.set_codes(forecast, date(2026, 10, 18), {6: 45, 7: 45})
+        periods = board.weather_periods(forecast, moment(2026, 10, 17, 7, 20).timestamp())
+        self.assertEqual([p["code"] for p in periods], [0, 0])
+
+    def test_rain_in_the_coming_hours_wins_over_a_dry_majority(self):
+        forecast = self.forecast(date(2026, 10, 13), weather_code=0)
+        for hour in forecast["hourly"]:
+            if board.local(hour["ts"]).hour == 12:
+                hour.update(weather_code=61, precipitation=1.0, precipitation_probability=80)
+        periods = board.weather_periods(forecast, moment(2026, 10, 13, 9).timestamp())
+        self.assertEqual(periods[0]["code"], 61)
+
+    def test_today_icon_looks_only_a_few_hours_ahead(self):
+        forecast = self.forecast(date(2026, 10, 13), weather_code=0)
+        self.set_codes(forecast, date(2026, 10, 13), {hour: 3 for hour in range(16, 22)})
+        periods = board.weather_periods(forecast, moment(2026, 10, 13, 9).timestamp())
+        self.assertEqual(periods[0]["code"], 0)
+        periods = board.weather_periods(forecast, moment(2026, 10, 13, 14).timestamp())
+        self.assertEqual(periods[0]["code"], 3)
+
     def test_frost_while_it_is_news(self):
         forecast = self.forecast(date(2026, 10, 13), temperature_2m=-2)
         chips = board.weather_chips(forecast, moment(2026, 10, 13, 20).timestamp())

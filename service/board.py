@@ -64,6 +64,9 @@ RAIN_NOW_MM = 0.3
 EVENING_HOUR = 18
 DAYTIME_FIRST_HOUR = 6
 DAYTIME_LAST_HOUR = 22
+# Today's icon shows the sky of the coming hours, not the day's worst hour (an early fog
+# would otherwise keep a sunny day grey from midnight on).
+TODAY_ICON_AHEAD_HOURS = 4
 STORM_CODES = (95, 96, 99)
 SNOW_CODES = (71, 73, 75, 77, 85, 86)
 STRONG_GUST_KMH = 60
@@ -571,9 +574,15 @@ def _daily_for(daily, day):
 
 
 def _code_of(hours):
-    codes = [hour.get("weather_code") for hour in hours
-             if isinstance(hour.get("weather_code"), int)]
-    return max(codes) if codes else None
+    """The sky over these hours: the worst code among the wet hours when it rains or snows,
+    otherwise the most common code (the worse one on a tie), so a few foggy hours do not
+    stand for a sunny day."""
+    coded = [hour for hour in hours if isinstance(hour.get("weather_code"), int)]
+    wet = [hour["weather_code"] for hour in coded if _is_wet(hour)]
+    if wet:
+        return max(wet)
+    codes = [hour["weather_code"] for hour in coded]
+    return max(codes, key=lambda code: (codes.count(code), code)) if codes else None
 
 
 def weather_periods(forecast, now_ts):
@@ -589,8 +598,12 @@ def weather_periods(forecast, now_ts):
         row = _daily_for(daily, today)
         rest = hours_between(hourly, now_ts - SECONDS_PER_HOUR,
                              at_hour(today, DAYTIME_LAST_HOUR))
+        coming = hours_between(hourly, now_ts, min(now_ts + TODAY_ICON_AHEAD_HOURS * SECONDS_PER_HOUR,
+                                                   at_hour(today, DAYTIME_LAST_HOUR)))
         if row:
-            period = {"label": "Dziś", "night": False, "code": row.get("weather_code"),
+            code = _code_of(coming)
+            period = {"label": "Dziś", "night": False,
+                      "code": row.get("weather_code") if code is None else code,
                       "max": _number(row.get("temperature_2m_max")),
                       "min": _number(row.get("temperature_2m_min")),
                       "precipitation": precipitation_text(rest, now_ts)}
@@ -609,7 +622,9 @@ def weather_periods(forecast, now_ts):
     if row:
         day_hours = hours_between(hourly, at_hour(tomorrow, DAYTIME_FIRST_HOUR),
                                   at_hour(tomorrow, DAYTIME_LAST_HOUR))
-        periods.append({"label": "Jutro", "night": False, "code": row.get("weather_code"),
+        code = _code_of(day_hours)
+        periods.append({"label": "Jutro", "night": False,
+                        "code": row.get("weather_code") if code is None else code,
                         "max": _number(row.get("temperature_2m_max")),
                         "min": _number(row.get("temperature_2m_min")),
                         "precipitation": precipitation_text(day_hours, now_ts)})
