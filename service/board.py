@@ -448,6 +448,15 @@ def personal_chips(now, events):
     return chips
 
 
+def near_chips(now, schedule, events):
+    """School and personal chips of today and tomorrow, today's first, each day by time.
+
+    A chip without a time, an all-day one, leads its day.
+    """
+    chips = school_chips(now, schedule) + personal_chips(now, events)
+    return sorted(chips, key=lambda chip: (chip.get("later", False), chip.get("starts_at", 0)))
+
+
 def _calendar_chip(event, when, priority, later):
     """What the event is, large; when it is, underneath. `later`: not today's."""
     return _timed({"icon": "calendar", "tone": "info", "title": _short(event.get("summary")),
@@ -808,7 +817,7 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
     # On the outdoor scale, so the window rule compares like with like.
     inside = {"temperature": living["temperature"], "humidity": living["humidity"],
               "band": air_band(sensors.get("living_pm25"), sensors.get("living_pm10"))}
-    near = school_chips(now, schedule) + personal_chips(now, calendar_events)
+    near = near_chips(now, schedule, calendar_events)
     shown = sum(1 for chip in near if chip["icon"] in EVENT_ICONS)
     chips = (weather_chips(forecast, now_ts) + near + calendar_chips(now)
              + pollen_chips(air_quality, now_ts)

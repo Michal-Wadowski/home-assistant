@@ -168,6 +168,21 @@ class PersonalCalendarTest(unittest.TestCase):
         self.assertEqual(len(board.personal_chips(moment(2026, 10, 14, 15), events)), 7)
 
 
+class NearChipsTest(unittest.TestCase):
+
+    def test_today_before_tomorrow_whatever_the_source(self):
+        items = [lesson("2026-10-21", "Historia")]
+        events = [event(moment(2026, 10, 20, 14, 45), moment(2026, 10, 20, 16), "Karate")]
+        chips = board.near_chips(moment(2026, 10, 20, 8), items, events)
+        self.assertEqual([chip["title"] for chip in chips], ["Karate", "Jutro sprawdzian"])
+
+    def test_day_by_time_all_day_first(self):
+        items = [lesson("2026-10-21", "Historia")]
+        events = [event(moment(2026, 10, 21, 7, 30), moment(2026, 10, 21, 8), "Dentysta")]
+        chips = board.near_chips(moment(2026, 10, 20, 19), items, events)
+        self.assertEqual([chip["title"] for chip in chips], ["Jutro sprawdzian", "Dentysta"])
+
+
 class TimedChipTest(unittest.TestCase):
 
     def test_test_gets_its_lesson_hours(self):
