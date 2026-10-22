@@ -111,6 +111,15 @@ class SchoolTest(unittest.TestCase):
                          "Dziś kartkówka")
         self.assertEqual(board.school_chips(moment(2026, 10, 13, 18), items), [])
 
+    def test_today_test_leaves_once_its_lesson_is_over(self):
+        items = [dict(lesson("2026-10-14", "Matematyka"), data=dict(
+                     lesson("2026-10-14", "Matematyka")["data"], lessonNumber=2)),
+                 {"type": "TIMETABLE_LESSON",
+                  "data": {"lessonNumber": 2, "from": "08:55:00", "to": "09:40:00"}}]
+        self.assertEqual(board.school_chips(moment(2026, 10, 14, 9, 30), items)[0]["title"],
+                         "Dziś sprawdzian")
+        self.assertEqual(board.school_chips(moment(2026, 10, 14, 16, 26), items), [])
+
     def test_day_off_today_shown_until_the_evening(self):
         items = [notice("2026-10-14", "Święto Edukacji - dzień wolny")]
         chips = board.school_chips(moment(2026, 10, 14, 15), items)

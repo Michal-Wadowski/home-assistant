@@ -355,15 +355,18 @@ def school_chips(now, items):
 
     "Next" skips whatever is not a school day -- a weekend, a holiday, a day off -- so on
     Friday it is Monday's tests that show, and a run of days off reads as one stretch.
-    Today's tests and today's day off show until the evening, like all-day events, ahead of
-    the next school day's.
+    Today's tests show until their lesson ends, or until the evening when its hours are not
+    known; today's day off shows until the evening, like all-day events, ahead of the next
+    school day's.
     """
     tests, days_off = school_entries(items)
     today = now.date()
     evening = now.hour >= ALL_DAY_SHOWN_UNTIL_HOUR
     chips = []
     if not evening and is_school_day(today, days_off) and today in tests:
-        chips += _test_chips(tests[today], "dziś")
+        chips += _test_chips([entry for entry in tests[today]
+                              if entry.get("end") is None or entry["end"] > now.timestamp()],
+                             "dziś")
     next_school_day = _next_school_day(today, days_off)
     off_run = [day for day in (today + timedelta(days=offset) for offset in
                                range(1 if evening else 0,
