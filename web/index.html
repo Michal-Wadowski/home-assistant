@@ -27,6 +27,7 @@
     --series-h: #67e8f9;
     --series-ah: #fcd34d;
     --series-att: #93c5fd;
+    --series-rain: #818cf8;
   }
   html { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -74,6 +75,7 @@
      which line needs no explaining. */
   .chart .axis-battery { fill: var(--series-b); }
   .chart .axis-quality { fill: var(--series-ok); }
+  .chart .axis-rain { fill: var(--series-rain); }
   /* Absolute humidity takes its room's colour, dashed: colour says where, dash says what. */
   .chart .trace.dashed { stroke-dasharray: 6 4; }
   /* A secondary reading on a two-scale panel (RH beside g/m3): its room colour, see-through. */
@@ -82,6 +84,8 @@
   .chart .trace { fill: none; stroke-width: 2; stroke-linejoin: round;
                   stroke-linecap: round; }
   .chart .band { stroke: none; opacity: .18; }
+  /* An hour's rain, from the end of the hour back to its start. */
+  .chart .bar { stroke: none; opacity: .45; }
   .chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
   /* Where measurement ends and forecast begins. */
   .chart .now-line { stroke: var(--fg); stroke-width: 1; opacity: .35; }
@@ -106,6 +110,7 @@
   .series-out { stroke: var(--series-out); fill: var(--series-out); color: var(--series-out); }
   .series-ack { stroke: var(--series-ack); fill: var(--series-ack); color: var(--series-ack); }
   .series-att { stroke: var(--series-att); fill: var(--series-att); color: var(--series-att); }
+  .series-rain { stroke: var(--series-rain); fill: var(--series-rain); color: var(--series-rain); }
   .ranges { display: flex; gap: 6px; margin: 0 0 10px; }
   .ranges button { font: inherit; color: var(--fg); background: var(--panel);
                    border: 1px solid var(--line); border-radius: 7px; padding: 4px 12px;
@@ -1160,6 +1165,8 @@ const DUST_LATEST = "/home-assistant/dust/latest";
 const TABLET = "/home-assistant/tablet";
 const AIRLY = "/home-assistant/airly";
 const FORECAST = "/home-assistant/forecast";
+// Outdoor PM by the hour: Airly's forecast, Open-Meteo's CAMS model after it.
+const SMOG = "/home-assistant/smog";
 // How far past "now" the charts reach while a forecast is loaded, as a fraction of the
 // range: 1 h looks 30 min ahead, 6 h three hours, 24 h twelve.
 const FORECAST_AHEAD_FRACTION = 0.5;
@@ -1201,6 +1208,13 @@ const HUMIDITY_HEIGHT = 220;
 // temperature trace and the hover readout tells traces apart by key.
 const HUMIDITY_KEY_PREFIX = "h:";
 const OUTDOOR_KEY_PREFIX = "out:";
+const SMOG_KEY_PREFIX = "smog:";
+const SMOG_SOURCES = { airly: "Airly", cams: "CAMS model" };
+// Rain shares the temperature chart on its own right-hand scale, topped at this many times
+// the wettest hour, so the bars stay in the lower part and never hide the temperatures.
+const RAIN_AXIS_HEADROOM = 3;
+const MIN_RAIN_AXIS_MM = 3;
+const RAIN_DECIMALS = 1;
 const HUMIDITY_DECIMALS = 1;
 // Derived by the service from the AHT's own temperature and RH in each frame.
 const ABSOLUTE_KEY_PREFIX = "ah:";
@@ -1237,6 +1251,7 @@ const MARKER_RADIUS = 3.5;
 let rangeHours = DEFAULT_RANGE_HOURS;
 let history = null;
 let forecast = null;
+let smog = null;
 let seriesOrder = [];
 
 const svgEscape = (value) => String(value).replace(/[&<>"]/g,
@@ -1321,11 +1336,13 @@ function chartSize(svgId, panel) {
            height: Math.round(svg.clientHeight) || panel.height };
 }
 
+const hasHours = (document) => Boolean(document && Array.isArray(document.hourly)
+                                        && document.hourly.length);
+
 // A chart's time axis: the history window, extended into the future only on a panel that
-// has a forecast to draw there (the temperature); the others end at "now".
+// has a forecast to draw there (temperature and rain, dust); the others end at "now".
 function timeAxis(panel) {
-  const ahead = panel && panel.forecast && forecast && Array.isArray(forecast.hourly)
-    ? rangeHours * HOUR * FORECAST_AHEAD_FRACTION : 0;
+  const ahead = panel && panel.forecast ? rangeHours * HOUR * FORECAST_AHEAD_FRACTION : 0;
   return { from: history.from, now: history.to, to: history.to + ahead };
 }
 
@@ -1393,12 +1410,25 @@ function drawChart(svgId, panel) {
               + `y2="${PAD_TOP + plotHeight}"/>`);
   }
 
+  // Bars behind everything: an hour's rain is context for the temperatures, not a curve.
+  groups.forEach((group) => group.traces.filter((trace) => trace.bars).forEach((trace) => {
+    const yOf = scaleOf(group);
+    trace.points.forEach((point) => {
+      const left = xOf(Math.max(axis.from, point.ts - HOUR));
+      const right = xOf(Math.min(axis.to, point.ts));
+      if (right <= left || point.mean <= 0) return;
+      const top = yOf(Math.min(point.mean, group.extent.high));
+      pieces.push(`<rect class="bar ${trace.className}" x="${left.toFixed(1)}" `
+                + `y="${top.toFixed(1)}" width="${(right - left).toFixed(1)}" `
+                + `height="${(yOf(group.extent.low) - top).toFixed(1)}"/>`);
+    });
+  }));
   // Bands behind every line, so one group's band cannot bury another group's curve.
-  groups.forEach((group) => group.traces.forEach((trace) => {
+  groups.forEach((group) => group.traces.filter((trace) => !trace.bars).forEach((trace) => {
     const band = bandPath(trace.points, history.bucket_seconds, xOf, scaleOf(group));
     if (band) pieces.push(`<path class="band ${trace.className}" d="${band}"/>`);
   }));
-  groups.forEach((group) => group.traces.forEach((trace) => {
+  groups.forEach((group) => group.traces.filter((trace) => !trace.bars).forEach((trace) => {
     const path = tracePath(trace.points, history.bucket_seconds, xOf, scaleOf(group));
     if (path) pieces.push(`<path class="trace ${trace.className}" d="${path}"/>`);
   }));
@@ -1449,23 +1479,66 @@ function derivedTraces(series, prefix, suffix) {
   })).filter((trace) => trace.points.length);
 }
 
+// One model field as chart points across the whole forecast axis, the extra fields of each
+// hour kept for the readout.
+function modelPoints(document, field, extra) {
+  if (!history || !hasHours(document)) return [];
+  const axis = timeAxis({ forecast: true });
+  return document.hourly
+    .filter((hour) => typeof hour[field] === "number"
+                      && hour.ts >= axis.from && hour.ts <= axis.to)
+    .map((hour) => ({ ts: hour.ts, mean: hour[field], min: hour[field], max: hour[field],
+                      ...(extra ? extra(hour) : {}) }));
+}
+
+// How far the forecast axis reaches past "now", for a legend that shows its last value.
+function aheadLabel() {
+  const axis = timeAxis({ forecast: true });
+  const aheadMinutes = Math.round((axis.to - axis.now) / SECONDS_PER_MINUTE);
+  return aheadMinutes >= SECONDS_PER_MINUTE
+    ? `+${Math.round(aheadMinutes / SECONDS_PER_MINUTE)} h` : `+${aheadMinutes} min`;
+}
+
 // The model's outside temperature, faint in the outside colour, across the whole axis: in
 // the past it lies under the measured line, which shows how far off the model runs; past
 // "now" it is the forecast.
 function forecastTrace() {
-  if (!history || !forecast || !Array.isArray(forecast.hourly)) return [];
-  const axis = timeAxis({ forecast: true });
-  const points = forecast.hourly
-    .filter((hour) => typeof hour.temperature_2m === "number"
-                      && hour.ts >= axis.from && hour.ts <= axis.to)
-    .map((hour) => ({ ts: hour.ts, mean: hour.temperature_2m,
-                      min: hour.temperature_2m, max: hour.temperature_2m }));
+  const points = modelPoints(forecast, "temperature_2m");
   // Named for the end of the axis, because that is the value the legend shows.
-  const aheadMinutes = Math.round((axis.to - axis.now) / SECONDS_PER_MINUTE);
-  const ahead = aheadMinutes >= SECONDS_PER_MINUTE
-    ? `+${Math.round(aheadMinutes / SECONDS_PER_MINUTE)} h` : `+${aheadMinutes} min`;
-  return points.length ? [{ key: "forecast", name: `forecast ${ahead}`, points,
+  return points.length ? [{ key: "forecast", name: `forecast ${aheadLabel()}`, points,
                             className: `${placeClassOf("1A539D")} faint` }] : [];
+}
+
+// Rain per hour, the past day's as well as the coming hours': bars on their own scale. The
+// legend gives what is still to fall on the shown part of the forecast.
+function rainTrace() {
+  const points = modelPoints(forecast, "precipitation",
+                             (hour) => ({ probability: hour.precipitation_probability }));
+  if (!points.length) return [];
+  const now = timeAxis({ forecast: true }).now;
+  const coming = points.filter((point) => point.ts > now)
+    .reduce((total, point) => total + point.mean, 0);
+  return [{ key: "rain", name: `rain ${aheadLabel()}`, className: "series-rain", bars: true,
+            points, legendValue: coming }];
+}
+
+function rainExtent(traces) {
+  const wettest = Math.max(0, ...traces.flatMap((trace) => trace.points.map((point) => point.max)));
+  return traces.length ? { low: 0, high: Math.max(wettest * RAIN_AXIS_HEADROOM, MIN_RAIN_AXIS_MM) }
+    : null;
+}
+
+// Outdoor PM2.5 and PM10 ahead, dashed in their fraction's colour: Airly's forecast, then the
+// CAMS model. Only from the hour in progress on: the measured outdoor line covers the past.
+function smogTraces() {
+  const from = timeAxis({ forecast: true }).now - HOUR;
+  return DUST_SERIES.filter((series) => series.key !== "pm1").map((series) => ({
+    key: SMOG_KEY_PREFIX + series.key,
+    name: `forecast ${series.name} ${aheadLabel()}`,
+    className: `${series.className} faint dashed`,
+    points: modelPoints(smog, series.key, (hour) => ({ source: hour.source }))
+      .filter((point) => point.ts > from),
+  })).filter((trace) => trace.points.length);
 }
 
 function batteryTrace() {
@@ -1514,7 +1587,8 @@ function linkTraces() {
 // Percent for anything on the link panel, volts for the battery, degrees for the rest.
 function unitOf(key) {
   if (key === "tablet") return { suffix: "%", scale: 100, decimals: 0 };
-  if (key === "dust" || key.startsWith(OUTDOOR_KEY_PREFIX)
+  if (key === "rain") return { suffix: " mm", scale: 1, decimals: RAIN_DECIMALS };
+  if (key === "dust" || key.startsWith(OUTDOOR_KEY_PREFIX) || key.startsWith(SMOG_KEY_PREFIX)
       || DUST_SERIES.some((series) => series.key === key)) {
     return { suffix: " \u00b5g/m\u00b3", scale: 1, decimals: 0 };
   }
@@ -1541,9 +1615,11 @@ function formatValue(key, value) {
 // in every function that draws. The link panel's extent is fixed rather than fitted.
 function panels() {
   const temperatures = tracesFor().concat(forecastTrace());
+  const rain = rainTrace();
+  const smogAhead = smogTraces();
   const battery = batteryTrace();
   const link = linkTraces();
-  const dust = dustTraces().concat(outdoorDustTraces());
+  const dust = dustTraces().concat(outdoorDustTraces(), smogAhead);
   // Relative humidity is the secondary reading: the same room colour, drawn faint.
   const humidity = humidityTraces().map((trace) => ({ ...trace, className: `${trace.className} faint` }));
   const absolute = derivedTraces("absolute_humidity", ABSOLUTE_KEY_PREFIX, "")
@@ -1551,10 +1627,11 @@ function panels() {
       .slice(ABSOLUTE_KEY_PREFIX.length)) }));
   return [
     { svgId: "tempChart", legendId: "legend", readoutId: "tempReadout", height: TEMP_HEIGHT,
-      forecast: true,
+      forecast: hasHours(forecast),
       empty: "no temperatures recorded yet",
       groups: [{ key: "temperature", traces: temperatures,
-                 extent: extentOf(temperatures, MIN_TEMP_SPAN_C) }] },
+                 extent: extentOf(temperatures, MIN_TEMP_SPAN_C) },
+               { key: "rain", traces: rain, extent: rainExtent(rain) }] },
     // Battery and link quality share a panel with a scale each: volts on the left, percent
     // on the right. Quality's extent is fixed whether or not there is data, so the panel
     // still draws a 0-100% axis before the first frame carrying an attempt number arrives.
@@ -1581,6 +1658,7 @@ function panels() {
           extent: extentOf(humidity, MIN_HUMIDITY_SPAN_PERCENT) },
       ] },
     { svgId: "dustChart", legendId: "dustLegend", readoutId: "dustReadout", height: DUST_HEIGHT,
+      forecast: smogAhead.length > 0,
       empty: "no dust readings yet",
       note: dust.length ? "" : "no dust readings yet",
       groups: [{ key: "dust", traces: dust, extent: dustExtent(dust) }] },
@@ -1593,7 +1671,7 @@ function renderLegends(list) {
       const latest = trace.points[trace.points.length - 1];
       return `<span><span class="swatch ${trace.className}"></span>`
            + `${svgEscape(trace.name)} `
-           + `<b>${formatValue(trace.key, latest.mean)}</b></span>`;
+           + `<b>${formatValue(trace.key, trace.legendValue ?? latest.mean)}</b></span>`;
     });
     el(panel.legendId).innerHTML = entries.length ? entries.join("")
       : (panel.empty ? `<span class="muted">${panel.empty}</span>` : "");
@@ -1659,8 +1737,10 @@ function readoutHtml(ts, rows) {
   return `<span class="when">${time}</span>` + rows.map((row) => {
     // A quality figure on its own says a dip happened but not which fault caused it, and
     // the two are fixed in completely different places.
-    const why = row.trace.key === "quality" && typeof row.point.delivery === "number"
+    let why = row.trace.key === "quality" && typeof row.point.delivery === "number"
       ? ` <small>${(row.point.delivery * 100).toFixed(0)}% delivered</small>` : "";
+    if (typeof row.point.probability === "number") why = ` <small>${row.point.probability}% chance</small>`;
+    if (row.point.source) why = ` <small>${SMOG_SOURCES[row.point.source] || row.point.source}</small>`;
     return `<span><span class="swatch ${row.trace.className}"></span>${svgEscape(row.trace.name)} `
          + `<b>${formatValue(row.trace.key, row.point.mean)}</b>${why}</span>`;
   }).join("");
@@ -1743,16 +1823,19 @@ async function refreshHistory() {
   try {
     // link_src: the quality curve is the temperature node's link. Two nodes in different
     // places have two different links, and one score over both would describe neither.
-    const [response, forecastResponse] = await Promise.all([
+    const [response, forecastResponse, smogResponse] = await Promise.all([
       fetch(`${HISTORY}?hours=${hours}&link_src=${SENSOR}`),
       fetch(FORECAST).catch(() => null),
+      fetch(SMOG).catch(() => null),
     ]);
     if (!response.ok) throw new Error("HTTP " + response.status);
     const loaded = await response.json();
     const loadedForecast = forecastResponse && forecastResponse.ok ? await forecastResponse.json() : null;
+    const loadedSmog = smogResponse && smogResponse.ok ? await smogResponse.json() : null;
     if (request !== historyRequest) return;
     history = loaded;
     forecast = loadedForecast;
+    smog = loadedSmog;
     // A stable order, so a sensor keeps its colour between refreshes and between ranges.
     seriesOrder = Object.keys(history.sensors)
       .filter((identifier) => !RETIRED_SENSORS.has(identifier)).sort();

@@ -29,6 +29,7 @@ like the nginx route:
     GET  /tablet                                        charger status   -> 200 JSON
     GET  /airly                                         outdoor PM, poll state -> 200
     GET  /forecast                                      Open-Meteo forecast -> 200 JSON
+    GET  /smog                                          outdoor PM by the hour -> 200 JSON
     GET  /board                                         the couch tablet's board -> 200 JSON
     GET  /panel/                                        the couch tablet's page  -> 200 HTML
     POST /cleaner {"fan": "off|low|med|high"} and/or {"mute": bool} and/or {"auto": bool}
@@ -1852,6 +1853,8 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
             return self._send_json(200, self.airly.status())
         if route == "/forecast":
             return self._send_json(200, self.forecast.status())
+        if route == "/smog":
+            return self._send_json(200, self._smog_document())
         if route == "/board":
             return self._send_json(200, self._board_document())
         if route == "/panel":
@@ -1996,6 +1999,11 @@ class HomeAssistantHandler(BaseHTTPRequestHandler):
         extension = os.path.splitext(candidate)[1].lower()
         self._send_bytes(200, STATIC_CONTENT_TYPES.get(extension, DEFAULT_CONTENT_TYPE),
                          body)
+
+    def _smog_document(self):
+        air_quality = self.air_quality.status()
+        return {"hourly": smog_hours(self.airly.status()["forecast"], air_quality.get("hourly")),
+                "error": air_quality.get("error")}
 
     def _board_document(self):
         store = self.store
@@ -2210,6 +2218,19 @@ class AirlyPoller(threading.Thread):
         with self.lock:
             return {"latest": latest, "error": self.error, "polled_at": self.polled_at,
                     "quota_left": self.quota_left, "forecast": list(self.forecast)}
+
+
+def smog_hours(airly_hours, model_hours):
+    """Outdoor PM by the hour as [{"ts", "pm25", "pm10", "source"}]: Airly's own forecast
+    where it has one, Open-Meteo's CAMS model after it, where Airly's 24 h end."""
+    airly = [{"ts": hour["ts"], "pm25": hour["pm25"], "pm10": hour.get("pm10"),
+              "source": "airly"} for hour in airly_hours or []]
+    last = max([hour["ts"] for hour in airly] or [float("-inf")])
+    model = [{"ts": hour["ts"], "pm25": hour.get("pm2_5"), "pm10": hour.get("pm10"),
+              "source": "cams"} for hour in model_hours or []
+             if isinstance(hour.get("pm2_5"), (int, float))
+             and hour.get("ts", 0) > last]
+    return sorted(airly + model, key=lambda hour: hour["ts"])
 
 
 def columns_to_rows(block, names):
