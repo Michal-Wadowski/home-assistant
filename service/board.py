@@ -394,7 +394,7 @@ def _day_off_chip(first, last, days_off, today):
     if last != first:
         when += "–" + WEEKDAYS_SHORT[last.weekday()]
     return {"icon": "school-off", "tone": "good", "title": "%s wolne" % when.capitalize(),
-            "detail": _short(days_off.get(first)), "priority": 1, "later": first > today}
+            "detail": _short(days_off.get(first)), "priority": 2, "later": first > today}
 
 
 def _test_chips(entries, when, later=False):

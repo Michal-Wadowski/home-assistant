@@ -191,6 +191,15 @@ class NearChipsTest(unittest.TestCase):
         chips = board.near_chips(moment(2026, 10, 20, 19), items, events)
         self.assertEqual([chip["title"] for chip in chips], ["Jutro sprawdzian", "Dentysta"])
 
+    def test_board_keeps_today_before_tomorrows_day_off(self):
+        items = [notice("2026-10-14", "Święto Edukacji - dzień wolny od zajęć dydaktycznych: SP")]
+        events = [event(moment(2026, 10, 13, 17), moment(2026, 10, 13, 18), "Karate")]
+        document = board.build(moment(2026, 10, 13, 15).timestamp(), {}, None, None, None, None,
+                               items, 0, events)
+        titles = [chip["title"] for chip in document["chips"]
+                  if chip["icon"] in ("calendar", "school-off")]
+        self.assertEqual(titles, ["Karate", "Jutro wolne"])
+
 
 class TimedChipTest(unittest.TestCase):
 
