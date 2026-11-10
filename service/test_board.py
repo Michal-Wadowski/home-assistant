@@ -62,6 +62,10 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(chips[0]["title"], "Jutro święto")
         self.assertEqual(chips[0]["note"], "sklepy zamknięte")
 
+    def test_tomorrow_marked_later_today_not(self):
+        self.assertTrue(board.calendar_chips(moment(2026, 11, 10))[0]["later"])
+        self.assertFalse(board.calendar_chips(moment(2026, 11, 11))[0]["later"])
+
     def test_clock_change_countdown(self):
         self.assertEqual(board.clock_change_chips(moment(2026, 10, 24))[0]["title"],
                          "Zmiana czasu w nocy")

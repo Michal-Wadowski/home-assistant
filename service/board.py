@@ -503,20 +503,21 @@ def calendar_chips(now):
     tomorrow = today + timedelta(days=1)
     chips = []
     for day, when in ((today, "Dziś"), (tomorrow, "Jutro")):
+        later = day != today
         name = holiday_name(day)
         if name:
             chip = {"icon": "holiday", "tone": "info", "title": "%s święto" % when,
-                    "detail": _short(name), "priority": 3}
+                    "detail": _short(name), "priority": 3, "later": later}
             if day.weekday() != SUNDAY:
                 chip["note"] = "sklepy zamknięte"
             chips.append(chip)
         if is_trading_sunday(day):
             chips.append({"icon": "shop", "tone": "good",
                           "title": "%s niedziela handlowa" % when, "detail": "sklepy otwarte",
-                          "priority": 3})
+                          "priority": 3, "later": later})
         if day == easter_sunday(day.year) + timedelta(days=HOLY_SATURDAY_OFFSET):
             chips.append({"icon": "shop", "tone": "warn", "title": "%s Wielka Sobota" % when,
-                          "detail": SHOPS_CLOSE_EARLY, "priority": 3})
+                          "detail": SHOPS_CLOSE_EARLY, "priority": 3, "later": later})
     chips += clock_change_chips(now)
     return chips
 
