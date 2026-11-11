@@ -528,9 +528,10 @@ def clock_change_chips(now):
         sunday = last_sunday(today.year, month)
         days_left = (sunday - today).days
         if 0 < days_left <= CLOCK_CHANGE_NOTICE_DAYS:
-            when = "w nocy" if days_left == 1 else "w niedzielę"
+            tonight = days_left == 1
+            when = "w nocy" if tonight else "w niedzielę"
             return [{"icon": "clock", "tone": "info", "title": "Zmiana czasu %s" % when,
-                     "detail": sleep, "priority": 4}]
+                     "detail": sleep, "priority": 4, "later": not tonight}]
         if days_left == 0 and now.hour < NOON:
             shift = "do przodu" if month == DST_START_MONTH else "wstecz"
             return [{"icon": "clock", "tone": "info", "title": "Dziś zmiana czasu",
@@ -658,22 +659,24 @@ def weather_chips(forecast, now_ts):
         when = local(storms[0]["ts"])
         chips.append({"icon": "storm", "tone": "alert", "title": "Burza",
                       "detail": "%s ok. %d" % (relative_day(when.date(), today), when.hour),
-                      "priority": 0})
+                      "priority": 0, "later": when.date() != today})
     gusts = [hour for hour in ahead
              if (_number(hour.get("wind_gusts_10m")) or 0) >= STRONG_GUST_KMH]
     if gusts:
         strongest = max(gusts, key=lambda hour: hour["wind_gusts_10m"])
+        gust_day = local(strongest["ts"]).date()
         chips.append({"icon": "wind", "tone": "alert", "title": "Silny wiatr",
                       "detail": "%s, porywy %d km/h" % (
-                          relative_day(local(strongest["ts"]).date(), today),
-                          whole(strongest["wind_gusts_10m"])), "priority": 0})
+                          relative_day(gust_day, today),
+                          whole(strongest["wind_gusts_10m"])), "priority": 0,
+                      "later": gust_day != today})
     for day in (today, tomorrow):
         row = _daily_for(daily, day)
         if row and (_number(row.get("temperature_2m_max")) or 0) >= HEAT_C:
             chips.append({"icon": "heat", "tone": "alert", "title": "Upał",
                           "detail": "%s %d°" % (relative_day(day, today),
                                                 whole(row["temperature_2m_max"])),
-                          "priority": 0})
+                          "priority": 0, "later": day != today})
             break
     today_row = _daily_for(daily, today)
     if (now.hour >= FROST_FROM_HOUR or now.hour < FROST_UNTIL_HOUR) and today_row \
@@ -795,6 +798,14 @@ def outdoor_air(airly_latest, airly_forecast, air_quality, now_ts, max_age_secon
     return current, [(ts, value) for ts, value in forecast if value is not None]
 
 
+def by_day_then_priority(chips):
+    """Today's chips ahead of every later one, each group most important first.
+
+    The sort is stable, so chips of one priority keep the order they were built in: by time.
+    """
+    return sorted(chips, key=lambda chip: (chip.get("later", False), chip["priority"]))
+
+
 def _rounded(value, decimals=1):
     return round(value, decimals) if isinstance(value, (int, float)) else None
 
@@ -826,7 +837,7 @@ def build(now_ts, sensors, airly_latest, airly_forecast, air_quality, forecast, 
     chips = (weather_chips(forecast, now_ts) + near + calendar_chips(now)
              + pollen_chips(air_quality, now_ts)
              + week_ahead_chips(now, calendar_events, schedule, shown))
-    chips.sort(key=lambda chip: chip["priority"])
+    chips = by_day_then_priority(chips)
     theme, theme_label = theme_of(today)
     today_row = _daily_for((forecast or {}).get("daily"), today)
     hour = current_hour(hourly, now_ts)

@@ -423,5 +423,30 @@ class WeatherTest(unittest.TestCase):
         self.assertEqual(titles[:2], ["Burza", "Silny wiatr"])
 
 
+class ChipOrderTest(unittest.TestCase):
+    def test_todays_holiday_ahead_of_tomorrows_events(self):
+        now = moment(2026, 11, 11, 20, 40)
+        events = [event(moment(2026, 11, 12, 12, 35), moment(2026, 11, 12, 13), "Wizyta"),
+                  event(moment(2026, 11, 12, 14, 45), moment(2026, 11, 12, 16), "Karate")]
+        chips = board.build(now.timestamp(), {}, None, None, None, None, [], 0, events)["chips"]
+        self.assertEqual([(chip["title"], chip["later"]) for chip in chips],
+                         [("Dziś święto", False), ("Wizyta", True), ("Karate", True)])
+
+    def test_today_before_later_then_by_priority(self):
+        chips = [{"title": "jutro ważne", "priority": 0, "later": True},
+                 {"title": "dziś mniej ważne", "priority": 4},
+                 {"title": "za tydzień", "priority": 5, "later": True},
+                 {"title": "dziś ważne", "priority": 2, "later": False}]
+        self.assertEqual([chip["title"] for chip in board.by_day_then_priority(chips)],
+                         ["dziś ważne", "dziś mniej ważne", "jutro ważne", "za tydzień"])
+
+    def test_tomorrows_storm_is_marked_later(self):
+        weather = WeatherTest()
+        forecast = weather.forecast(date(2026, 7, 13), weather_code=0)
+        weather.set_codes(forecast, date(2026, 7, 14), {15: 95})
+        chips = board.weather_chips(forecast, moment(2026, 7, 13, 9).timestamp())
+        self.assertEqual([(chip["title"], chip["later"]) for chip in chips], [("Burza", True)])
+
+
 if __name__ == "__main__":
     unittest.main()
